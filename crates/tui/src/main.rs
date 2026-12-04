@@ -546,13 +546,10 @@ fn run_record(args: &Args) -> Result<()> {
         recording.seconds,
         size as f64 / 1_048_576.0
     );
-    match recording.peak_db {
-        Some(peak) => println!(
-            "  pico {peak:.1} dBFS, ganancia aplicada {gain:+.1} dB",
-            gain = recording.gain_db
-        ),
-        None => {}
-    }
+    if let Some(peak) = recording.peak_db { println!(
+        "  pico {peak:.1} dBFS, ganancia aplicada {gain:+.1} dB",
+        gain = recording.gain_db
+    ) }
     if args.seconds.is_none() && recording.track.duration_ms > 0 {
         let expected = recording.track.duration_ms as f64 / 1000.0;
         let diff = recording.seconds - expected;
@@ -877,7 +874,7 @@ fn run_tui(args: Args) -> Result<()> {
     if let Some(fps) = args.fps {
         cfg.ui.fps = fps.clamp(20, 60);
     }
-    if ArtMode::from_str(&cfg.ui.art_mode).is_none() {
+    if ArtMode::parse(&cfg.ui.art_mode).is_none() {
         cfg.ui.art_mode = "plain".into();
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -954,9 +951,6 @@ fn event_loop(
         *last = now;
 
         app.tick(dt);
-        if app.needs_redraw {
-            app.needs_redraw = false;
-        }
         if app.hard_clear {
             app.hard_clear = false;
             terminal.clear()?;
@@ -975,6 +969,8 @@ fn event_loop(
         hires::render(&mut stdout, app, &mut hires);
         let _ = execute!(stdout, EndSynchronizedUpdate);
         if app.should_quit {
+            // Lo que el debounce dejó pendiente se escribe al salir.
+            app.flush_config(true);
             return Ok(());
         }
 

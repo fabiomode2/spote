@@ -10,6 +10,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -122,6 +123,27 @@ fun SpoteApp(
     val state by appViewModel.state.collectAsStateWithLifecycle()
     val socialState by socialViewModel.state.collectAsStateWithLifecycle()
     val socialNotice by socialViewModel.notices.collectAsStateWithLifecycle()
+    val pendingSetup by socialViewModel.pendingSetup.collectAsStateWithLifecycle()
+    // Confirmación obligatoria antes de cambiar de servidor y clave: el intent
+    // `spote://setup` lo puede lanzar cualquier app instalada.
+    pendingSetup?.let { link ->
+        AlertDialog(
+            onDismissRequest = socialViewModel::dismissPendingSetup,
+            title = { Text("¿Configurar este servidor?") },
+            text = {
+                Text(
+                    "El enlace apunta a ${link.serverUrl}. Si aceptas, spote usará " +
+                        "ese servidor y esa clave de cliente.",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = socialViewModel::confirmPendingSetup) { Text("Conectar") }
+            },
+            dismissButton = {
+                TextButton(onClick = socialViewModel::dismissPendingSetup) { Text("Cancelar") }
+            },
+        )
+    }
     val presenceAvatars = socialState.presences.mapNotNull { presence ->
         presence.user.avatar?.takeIf { it.isNotBlank() }?.let { presence.user.name to it }
     }.toMap()
@@ -425,9 +447,7 @@ fun SpoteApp(
                             },
                             onPlayTrack = { appViewModel.play(it) },
                             onMore = { openTrackMenu(it) },
-                            onDownload = {
-                                album.tracks.firstOrNull()?.let { appViewModel.toggleDownload(it.key) }
-                            },
+                            onDownload = { appViewModel.downloadAlbum(album.id) },
                             onLike = {
                                 appViewModel.toggleAlbumFavorite(album)
                             },
@@ -550,7 +570,11 @@ fun SpoteApp(
                 val playlist = (state.home.playlists + state.library.playlists)
                     .firstOrNull { it.id == playlistId }
                     ?: appViewModel.playlist(playlistId)
-                if (playlist != null) {
+                if (playlist == null) {
+                    // Sin rama `else` la pantalla quedaba en blanco, sin barra ni
+                    // botón de volver, si la playlist desaparecía.
+                    MissingContent(onBack = { navController.popBackStack() })
+                } else {
                     PlaylistScreen(
                         playlist = playlist,
                         tracks = playlist.tracks,
@@ -625,6 +649,8 @@ fun SpoteApp(
                         onPlayTrack = { appViewModel.play(it) },
                         onMore = { openTrackMenu(it) },
                     )
+                } else {
+                    MissingContent(onBack = { navController.popBackStack() })
                 }
             }
             composable("downloads") {
@@ -1051,6 +1077,31 @@ private fun TrackActionsSheet(
                     onClick = onRemoveFromLibrary,
                 )
             }
+        }
+    }
+}
+
+/**
+ * Suelo para rutas cuyo contenido ya no existe (playlist borrada, sala cerrada).
+ * Sin esto la pantalla quedaba en blanco y no había forma de volver.
+ */
+@Composable
+private fun MissingContent(onBack: () -> Unit) {
+    AppBackground {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            Text(
+                text = "Esto ya no está disponible",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onBackground,
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            TextButton(onClick = onBack) { Text("Volver") }
         }
     }
 }

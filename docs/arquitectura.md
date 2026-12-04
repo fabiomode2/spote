@@ -34,6 +34,12 @@ MPRIS, SQLite) vive en un worker.
 | `app/context.rs` | menú contextual de clic derecho (estado, borrar, descargar, artista). |
 | `app/layout_editor.rs` | editor de diseño en caliente (`E`): paneles, docks y tamaños. |
 | `app/keymap.rs` | fuente única de leyendas y ayuda; la barra inferior no miente. |
+| `app/audio_ui.rs` | pestaña `♫ audio`: EQ de 10 bandas, preamp, normalización y limitador. |
+| `app/lyrics_search.rs` | búsqueda manual de letras (candidatos de LRCLIB con vista previa). |
+| `app/mini.rs` | servidor NDJSON del mini reproductor (`spote-mini`). |
+| `app/mpris.rs` | publicación MPRIS: snapshot del transporte y comandos del bus. |
+| `app/social_ui.rs` | pestaña de salas: lista, miembros, invitaciones y chat. |
+| `app/wrapped.rs` | resumen de escucha (`W`): totales, top y actividad por meses. |
 
 Las pistas guardan `artists_json` + `artists_version` + `album_artist`; el
 backfill rellena la lista sin tocar claves ni FTS. La navegación de documentos
@@ -46,6 +52,11 @@ lee el estado → el usuario pulsa algo → `on_key`/`on_mouse` → `perform`.
 
 Los workers (`fetch.rs`, `spotify_jobs.rs`, `Downloader`, `stream.rs`) hablan por canales
 `std::sync::mpsc`; nunca se llama a red/disco desde el hilo de dibujo.
+
+La configuración se guarda con `App::save_config` (marca `cfg_dirty`) y se
+escribe en `flush_config`, una vez por tick y al salir: serializar el TOML en
+cada evento de entrada era decenas de escrituras por segundo. Las cachés con
+dueño (miniaturas, arte, letras) tienen tope y se vacían al pasarse.
 
 ## TUI: `ui/` (dibujo)
 
@@ -64,6 +75,9 @@ Los workers (`fetch.rs`, `spotify_jobs.rs`, `Downloader`, `stream.rs`) hablan po
 | `artist_backfill.rs` | Worker de fondo que completa artistas vía Spotify/Deezer. |
 | `ui/chrome.rs` | barra superior, navegación, transporte, barra de progreso y leyenda. |
 | `ui/overlays.rs` | ayuda, editor de efectos y formularios modales. |
+| `ui/audio.rs` | dibujo del ecualizador y sus controles. |
+| `ui/detail.rs` | fichas de artista y de álbum en la columna lateral o a pantalla completa. |
+| `ui/wrapped.rs` | paneles del resumen de escucha. |
 
 Todo lo clickable se registra en `app.hit` (`Rect → Action`). El último registro
 gana, así que un botón pequeño debe añadirse **después** de su fila.

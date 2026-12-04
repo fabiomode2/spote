@@ -675,7 +675,7 @@ impl ThumbMode {
         }
     }
 
-    pub fn from_str(text: &str) -> Self {
+    pub fn parse(text: &str) -> Self {
         match text {
             "plain" | "fiel" => Self::Plain,
             "off" | "apagado" => Self::Off,
@@ -1144,6 +1144,9 @@ impl ContextMenu {
     }
 }
 
+/// Miniaturas cacheadas antes de vaciar (cada una lleva su PNG de 192 px).
+const MAX_THUMBS: usize = 256;
+
 pub struct App {
     pub cfg: Config,
     pub lib: Library,
@@ -1441,6 +1444,8 @@ pub struct App {
     pub social_connected: bool,
     pub last_social_error: Option<Instant>,
     pub clock_offset_ms: i64,
+    /// Menor RTT de las muestras de reloj aceptadas (para descartar las malas).
+    pub clock_best_rtt: Option<i64>,
     pub applying_remote: bool,
     pub pending_room_target: Option<u64>,
     pub room_selected: usize,
@@ -1451,8 +1456,11 @@ pub struct App {
     pub last_spotify_poll: Instant,
     pub spotify_warned: bool,
     pub should_quit: bool,
+    /// La config cambió y aún no se ha escrito (ver `flush_config`).
+    pub cfg_dirty: bool,
+    /// Último cambio de config: el guardado espera a que el usuario pare.
+    pub cfg_dirty_since: Instant,
     /// Fuerza un repintado completo en el siguiente frame (cambios de layout).
-    pub needs_redraw: bool,
     /// Limpieza dura del terminal y de las imágenes Kitty (arranque, resize).
     /// Los cambios normales solo piden un frame, nunca un `clear`.
     pub hard_clear: bool,
@@ -1462,7 +1470,7 @@ pub struct App {
 impl App {
     pub fn new(cfg: Config) -> anyhow::Result<Self> {
         let lib = Library::open(&config::db_path())?;
-        let art_mode = ArtMode::from_str(&cfg.ui.art_mode).unwrap_or_default();
+        let art_mode = ArtMode::parse(&cfg.ui.art_mode).unwrap_or_default();
         let viz = Viz::from_preset(&cfg.ui.viz);
         let mini_viz = Viz::from_preset(&cfg.ui.viz);
         let player_volume = cfg.player.volume;
@@ -1648,15 +1656,15 @@ impl App {
             search_worker: SearchWorker::start(),
             palette: PaletteRuntime::new(Palette::dark(), cfg.ui.theme_fade_ms),
             dominant: Palette::dark(),
-            palette_variant: PaletteVariant::from_str(&cfg.ui.palette_variant).unwrap_or_default(),
+            palette_variant: PaletteVariant::parse(&cfg.ui.palette_variant).unwrap_or_default(),
             palette_selected: 0,
-            palette_original: PaletteVariant::from_str(&cfg.ui.palette_variant).unwrap_or_default(),
+            palette_original: PaletteVariant::parse(&cfg.ui.palette_variant).unwrap_or_default(),
             effects_selected: 0,
             list_cards: cfg.ui.list_cards,
             viz_background: cfg.ui.viz_background,
             vcenter: cfg.ui.layout.vcenter,
             zen: cfg.ui.zen,
-            thumb_mode: ThumbMode::from_str(&cfg.ui.thumb_mode),
+            thumb_mode: ThumbMode::parse(&cfg.ui.thumb_mode),
             playlist_form: PlaylistForm::default(),
             import_input: String::new(),
             progress_in_viz: cfg.ui.progress_in_viz,
@@ -1706,6 +1714,7 @@ impl App {
             social_connected: false,
             last_social_error: None,
             clock_offset_ms: 0,
+            clock_best_rtt: None,
             applying_remote: false,
             pending_room_target: None,
             room_selected: 0,
@@ -1715,7 +1724,8 @@ impl App {
             last_spotify_poll: Instant::now(),
             spotify_warned: false,
             should_quit: false,
-            needs_redraw: false,
+            cfg_dirty: false,
+            cfg_dirty_since: Instant::now(),
             hard_clear: false,
             spectrum_at: Instant::now(),
             cfg: cfg.clone(),
@@ -1756,6 +1766,34 @@ impl App {
     }
 
     // --------------------------------------------------------------- vista
+    /// Marca la config como pendiente de guardar. El guardado real lo hace
+    /// [`Self::flush_config`]: serializar el TOML en cada evento de entrada
+    /// (arrastrar un panel, mover el volumen con la rueda) hacía decenas de
+    /// escrituras por segundo en el hilo de la UI.
+    pub fn save_config(&mut self) {
+        self.cfg_dirty = true;
+        self.cfg_dirty_since = Instant::now();
+    }
+
+    /// Escribe la config si hay cambios. `force` la guarda ya (al salir).
+    pub fn flush_config(&mut self, force: bool) {
+        if !self.cfg_dirty {
+            return;
+        }
+        if !force && self.cfg_dirty_since.elapsed() < std::time::Duration::from_millis(700) {
+            return;
+        }
+        self.cfg_dirty = false;
+        if let Err(err) = self.cfg.save() {
+            // Antes todos los sitios hacían `.ok()`: si el disco era de solo
+            // lectura, el usuario nunca sabía que sus ajustes no se guardaban.
+            self.toast(
+                format!("no pude guardar la config: {err}"),
+                ToastKind::Warn,
+            );
+        }
+    }
+
     pub fn refresh_view(&mut self) {
         let previous = std::mem::take(&mut self.view);
         let mut error = None;
@@ -1809,7 +1847,11 @@ impl App {
                     Vec::new()
                 }
             }
-            Tab::Search | Tab::Audio | Tab::Room | Tab::Settings => Vec::new(),
+            // Estas pestañas no usan `view`: se conserva la anterior en vez de
+            // vaciarla. Vacíala un refresco de fondo (fin de descarga, letra…)
+            // y `goto_section` recalculaba `selected` sobre una lista vacía, así
+            // que al volver a la biblioteca se perdía el sitio.
+            Tab::Search | Tab::Audio | Tab::Room | Tab::Settings => previous.clone(),
         };
         if self.tab == Tab::Library && !self.lib_query.trim().is_empty() {
             // FTS5 busca en toda la biblioteca, no solo en las primeras 500
@@ -2592,7 +2634,7 @@ impl App {
         let rebuild = self
             .shuffle_state
             .as_ref()
-            .map_or(true, |state| state.order_snapshot().len() != len);
+            .is_none_or(|state| state.order_snapshot().len() != len);
         if rebuild {
             let mut state = ShuffleState::new(len, current);
             state.enable(len, current);
@@ -2724,7 +2766,7 @@ impl App {
         if let Some(player) = &self.player {
             player.set_loop(self.loop_file);
         }
-        self.cfg.save().ok();
+        self.save_config();
     }
 
     pub fn toggle_shuffle(&mut self) {
@@ -2739,7 +2781,7 @@ impl App {
             return;
         }
         self.cfg.playback.shuffle = self.shuffle_on;
-        self.cfg.save().ok();
+        self.save_config();
         if self.shuffle_on {
             if self.play_context.is_empty() && !self.view.is_empty() {
                 let entries: Vec<QueueEntry> = self
@@ -2798,7 +2840,7 @@ impl App {
             RepeatMode::One => "one",
         }
         .to_string();
-        self.cfg.save().ok();
+        self.save_config();
         if let Some(player) = &self.player {
             player.set_loop(self.loop_file);
         }
@@ -3107,7 +3149,7 @@ impl App {
         self.cfg.player.volume = self.now.volume;
         // Durante el arrastre se guarda al soltar; en teclado/rueda, ya.
         if !self.dragging_volume {
-            self.cfg.save().ok();
+            self.save_config();
         }
         if let Some(player) = &self.player {
             player.set_volume(self.now.volume);
@@ -3125,7 +3167,7 @@ impl App {
             };
             self.cfg.player.volume = volume;
         }
-        self.cfg.save().ok();
+        self.save_config();
     }
 
     // ------------------------------------------------------------- ajustes
@@ -3370,7 +3412,7 @@ impl App {
     pub fn adjust_lyrics_size(&mut self, delta: i32) {
         let size = (i32::from(self.cfg.ui.lyrics_size) + delta).clamp(0, 2) as u8;
         self.cfg.ui.lyrics_size = size;
-        self.cfg.save().ok();
+        self.save_config();
         self.set_status(match size {
             0 => "letra compacta",
             2 => "letra grande",
@@ -3407,7 +3449,6 @@ impl App {
         }
         self.lyrics_follow = false;
         self.lyrics_scroll.set_target(next);
-        self.needs_redraw = true;
     }
 
     /// Vuelve a la línea que suena y reactiva el seguimiento.
@@ -3424,7 +3465,6 @@ impl App {
         self.lyrics_scroll.value = index as f32;
         self.lyrics_scroll.velocity = 0.0;
         self.lyrics_scroll.set_target(index as f32);
-        self.needs_redraw = true;
     }
 
     /// Activa/desactiva las letras generadas con captions o ASR. Al apagarlo,
@@ -3433,7 +3473,7 @@ impl App {
     pub fn toggle_generated_lyrics(&mut self) {
         let allow = !self.cfg.lyrics.allow_generated;
         self.cfg.lyrics.allow_generated = allow;
-        self.cfg.save().ok();
+        self.save_config();
         self.lyrics_worker.set_allow_generated(allow);
 
         let generated = self
@@ -3465,7 +3505,6 @@ impl App {
             },
             ToastKind::Info,
         );
-        self.needs_redraw = true;
     }
 
     /// Descarta la letra cacheada (p. ej. una coincidencia equivocada de
@@ -3603,6 +3642,7 @@ impl App {
 
     // ---------------------------------------------------------------- tick
     pub fn tick(&mut self, dt: f32) {
+        self.flush_config(false);
         if self.now.position_ms != self.now.position_seen_ms {
             self.now.position_seen_ms = self.now.position_ms;
             self.now.position_at = Instant::now();
@@ -3836,8 +3876,7 @@ impl App {
         if let Some(preset) = crate::viz::preset_by_name(names[next]) {
             self.viz.set_preset(preset);
             self.cfg.ui.viz = names[next].to_string();
-            self.cfg.save().ok();
-            self.needs_redraw = true;
+            self.save_config();
         }
     }
 
@@ -4258,7 +4297,7 @@ impl App {
                 .as_ref()
                 .map(|track| format!("ambient:{}", track.key));
             let wanted_mode =
-                ArtMode::from_str(&self.cfg.ui.fx.mosaic_mode).unwrap_or(ArtMode::Half);
+                ArtMode::parse(&self.cfg.ui.fx.mosaic_mode).unwrap_or(ArtMode::Half);
             if wanted.as_deref() == Some(response.key.as_str()) && response.mode == wanted_mode {
                 if let Some(art) = response.art {
                     self.ambient_art = Some(art);
@@ -4297,6 +4336,7 @@ impl App {
             if let Some(art) = response.art {
                 self.thumb_retry.remove(&slot);
                 self.thumbs.insert(slot, art);
+                self.prune_thumb_caches();
             } else {
                 self.thumb_retry.insert(slot, Instant::now());
             }
@@ -4330,14 +4370,13 @@ impl App {
                 self.art_retry_at = Some(Instant::now() + Duration::from_secs(5));
             }
         }
-        if response.mode == ArtMode::Plain {
-            if response.png.is_some() {
+        if response.mode == ArtMode::Plain
+            && response.png.is_some() {
                 self.art_png = response.png.take();
                 self.art_png_key = response.key.clone();
                 self.art_png_size = response.png_size;
                 self.art_png_hint = (response.w, response.h);
             }
-        }
         if let Some(palette) = response.palette {
             self.dominant = palette;
             // Override por álbum guardado en SQLite; si no hay, se usa el
@@ -4352,8 +4391,8 @@ impl App {
             self.palette_variant = self
                 .lib
                 .setting(&lookup)
-                .and_then(|value| PaletteVariant::from_str(&value))
-                .or_else(|| PaletteVariant::from_str(&self.cfg.ui.palette_variant))
+                .and_then(|value| PaletteVariant::parse(&value))
+                .or_else(|| PaletteVariant::parse(&self.cfg.ui.palette_variant))
                 .unwrap_or_default();
             let chosen = self.dominant.variant(self.palette_variant);
             self.palette.go(chosen);
@@ -4835,7 +4874,7 @@ impl App {
                     self.social_user_id = user_id;
                     self.cfg.server.token = token;
                     self.cfg.server.name = user;
-                    let _ = self.cfg.save();
+                    self.save_config();
                 }
                 SocialEvent::Me(user) => {
                     self.social_user_id = user.id;
@@ -4866,6 +4905,16 @@ impl App {
                 }
                 SocialEvent::Clock(offset) => {
                     self.clock_offset_ms = offset;
+                    self.clock_best_rtt = None;
+                }
+                SocialEvent::ClockSample { offset, rtt } => {
+                    // Se queda la muestra con menor RTT: es la que menos error
+                    // asimétrico acumula. Así el offset se refresca solo cada
+                    // 10 s en vez de quedarse en el del arranque.
+                    if self.clock_best_rtt.is_none_or(|best| rtt <= best) {
+                        self.clock_best_rtt = Some(rtt);
+                        self.clock_offset_ms = offset;
+                    }
                 }
                 SocialEvent::Rooms(rooms) => {
                     if self.room.is_none() {
@@ -4899,8 +4948,10 @@ impl App {
                         }
                     }
                     if let Some(index) = self.rooms.iter().position(|r| r.id == room.id) {
+                        // Solo se actualiza la ficha: mover `room_selected` aquí
+                        // hacía que llegara un `RoomState` de otra sala y el
+                        // cursor saltara mientras se navegaba la lista.
                         self.rooms[index] = room.clone();
-                        self.room_selected = index;
                     } else {
                         self.rooms.push(room.clone());
                         self.room_selected = self.rooms.len().saturating_sub(1);
@@ -5171,7 +5222,7 @@ impl App {
             || self.cfg.ui.fx.mosaic_wallpaper
             || self.cfg.ui.fx.ambient == "mosaic"
             || self.cfg.ui.fx.ambient == "cover";
-        let mosaic_mode = ArtMode::from_str(&self.cfg.ui.fx.mosaic_mode).unwrap_or(ArtMode::Half);
+        let mosaic_mode = ArtMode::parse(&self.cfg.ui.fx.mosaic_mode).unwrap_or(ArtMode::Half);
         let ambient_key = format!("{}:{}", track.key, mosaic_mode.label());
         if ambient_mode && self.ambient_art_key != ambient_key && (local.is_some() || url.is_some())
         {
@@ -5218,7 +5269,7 @@ impl App {
         if !ambient_mode {
             return;
         }
-        let mode = ArtMode::from_str(&self.cfg.ui.fx.mosaic_mode).unwrap_or(ArtMode::Half);
+        let mode = ArtMode::parse(&self.cfg.ui.fx.mosaic_mode).unwrap_or(ArtMode::Half);
         let key = format!("{}:{}", track.key, mode.label());
         if self.ambient_art_key == key {
             return;
@@ -5312,6 +5363,19 @@ impl App {
             .filter(|((track, _, _), _)| track == key)
             .max_by_key(|((_, tw, th), _)| u32::from(*tw) * u32::from(*th))
             .map(|(_, art)| art)
+    }
+
+    /// Tope de las cachés de miniaturas. No hay LRU porque las miniaturas se
+    /// regeneran solas: al pasarse se vacían enteras, que es predecible y
+    /// acota la memoria de una sesión larga (antes crecía sin techo con cada
+    /// pista vista y cada tamaño de hueco).
+    fn prune_thumb_caches(&mut self) {
+        if self.thumbs.len() > MAX_THUMBS {
+            self.thumbs.clear();
+            self.thumb_pngs.clear();
+            self.thumb_requests.clear();
+            self.thumb_retry.clear();
+        }
     }
 
     /// Tira todas las miniaturas de una pista (cambió la portada).
@@ -5440,7 +5504,7 @@ impl App {
         }
         self.art_mode = mode;
         self.cfg.ui.art_mode = mode.label().to_string();
-        self.cfg.save().ok();
+        self.save_config();
         self.art_request_key.clear();
         self.art_request_size = (0, 0);
         if mode != ArtMode::Plain {

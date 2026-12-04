@@ -241,14 +241,18 @@ impl MiniApp {
     fn animate(&mut self, now: f64, dt: f32) {
         let targets = self.band_targets(now);
         let step = (dt * 60.0).clamp(0.0, 2.0);
-        for i in 0..MINI_BAND_COUNT {
-            let target = targets[i];
-            let rate = if target > self.smooth[i] { 0.50 } else { 0.16 };
-            self.smooth[i] += (target - self.smooth[i]) * (rate * step).clamp(0.0, 1.0);
-            if self.smooth[i] >= self.peaks[i] {
-                self.peaks[i] = self.smooth[i];
+        for ((smooth, peak), target) in self
+            .smooth
+            .iter_mut()
+            .zip(self.peaks.iter_mut())
+            .zip(targets.iter())
+        {
+            let rate = if *target > *smooth { 0.50 } else { 0.16 };
+            *smooth += (*target - *smooth) * (rate * step).clamp(0.0, 1.0);
+            if *smooth >= *peak {
+                *peak = *smooth;
             } else {
-                self.peaks[i] = (self.peaks[i] - dt * 0.30).max(self.smooth[i]);
+                *peak = (*peak - dt * 0.30).max(*smooth);
             }
         }
     }
@@ -1154,9 +1158,7 @@ fn icon_button(
         Color32::from_rgba_unmultiplied(17, 18, 24, 205)
     };
     painter.rect_filled(rect, rounding, background);
-    let color = if primary || active {
-        TEXT
-    } else if hovered {
+    let color = if primary || active || hovered {
         TEXT
     } else {
         MUTED
@@ -1282,8 +1284,7 @@ fn accent_color(rgb: [u8; 3]) -> Color32 {
     }
 }
 
-/// Color legible encima de un fondo `accent`.
-
+/// Volumen saneado: `NaN`/infinito y fuera de rango acaban siempre en `0..=1`.
 fn clean_volume(volume: f32) -> f32 {
     if volume.is_finite() {
         volume.clamp(0.0, 1.0)

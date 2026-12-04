@@ -343,6 +343,10 @@ pub fn kick_member(
 }
 
 pub fn leave_room(state: &AppState, user_id: &str, room_id: &str) -> Result<Room, AppError> {
+    // Antes de tocar nada: la sala tiene que ser visible para quien sale. Sin
+    // esto, cualquier autenticado con el UUID leía una sala privada (nombre,
+    // host, miembros y pista en curso) con un 200.
+    room(state, user_id, room_id)?;
     state.db.leave_room(room_id, user_id)?;
     let room = state
         .db
@@ -416,6 +420,13 @@ pub fn control(
             let position = req
                 .position_ms
                 .ok_or_else(|| AppError::BadRequest("position_ms required for seek".to_string()))?;
+            // Un `u64::MAX` se difundía a toda la sala y al persistirse se
+            // convertía en -1 (wrap del cast a i64).
+            if position > MAX_TRACK_DURATION_MS {
+                return Err(AppError::BadRequest(
+                    "position_ms out of range".to_string(),
+                ));
+            }
             st.position_ms = position;
             st.anchor_ms = now;
             st.start_at_ms = None;
@@ -693,12 +704,22 @@ pub(crate) fn validate_text<'a>(
     if value.chars().count() > max_chars {
         return Err(AppError::BadRequest(format!("{field} too long")));
     }
-    if value.chars().any(char::is_control) {
+    if value.chars().any(char::is_control) || value.chars().any(is_deceptive_format) {
         return Err(AppError::BadRequest(format!(
             "{field} contains control characters"
         )));
     }
     Ok(value)
+}
+
+/// Caracteres de formato invisibles (bidi y zero-width): `is_control()` solo
+/// cubre `Cc`, así que un `U+202E` pasaba y permitía invertir el orden de
+/// lectura de un nombre o de un mensaje en la terminal.
+fn is_deceptive_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+    )
 }
 
 pub(crate) fn validate_optional_text(

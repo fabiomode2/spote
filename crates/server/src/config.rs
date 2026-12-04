@@ -69,7 +69,11 @@ pub struct Config {
 
 impl Config {
     pub fn from_env() -> anyhow::Result<Self> {
-        let mut values: HashMap<String, String> = env::vars().collect();
+        // `env::vars()` panickea si alguna variable no es UTF-8 válido, justo
+        // en la función que existe para fallar con contexto.
+        let mut values: HashMap<String, String> = env::vars_os()
+            .filter_map(|(key, value)| Some((key.into_string().ok()?, value.into_string().ok()?)))
+            .collect();
 
         // Docker secrets / ficheros montados: `SPOTE_INVITE_FILE` y
         // `SPOTE_CLIENT_KEYS_FILE`. La variable directa tiene prioridad.

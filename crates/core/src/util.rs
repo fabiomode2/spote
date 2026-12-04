@@ -157,12 +157,32 @@ pub fn short_hash(text: &str) -> String {
     hex_sha1(text.as_bytes())[..8].to_string()
 }
 
-/// `true` si el binario existe en PATH.
+/// `true` si el binario existe en PATH y es ejecutable.
 pub fn which(bin: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
         .map(|dir| dir.join(bin))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| is_executable(candidate))
+}
+
+/// Fichero regular con algún bit de ejecución. Mirar solo `is_file()` hacía que
+/// un `yt-dlp` sin `+x` pasara el `doctor` y fallara luego al lanzarlo.
+pub fn is_executable(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 /// Devuelve una ruta segura (sin `..` ni separadores) para usar como nombre.

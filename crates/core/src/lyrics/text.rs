@@ -117,7 +117,7 @@ pub fn version_kind(title: &str, album: Option<&str>) -> VersionKind {
 fn group_contents(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = text;
-    while let Some(start) = rest.find(|ch| matches!(ch, '(' | '[' | '{')) {
+    while let Some(start) = rest.find(['(', '[', '{']) {
         let open = rest[start..].chars().next().unwrap_or('(');
         let close = match open {
             '[' => ']',
@@ -337,10 +337,30 @@ pub fn primary_artist(artist: &str) -> String {
         " vs. ",
     ] {
         if let Some(index) = lower.find(marker) {
-            cut = cut.min(index);
+            // `to_lowercase` puede cambiar el número de bytes (K → k, ẞ → ß),
+            // así que el índice hallado en `lower` no siempre es una frontera
+            // de carácter en `artist`. Se traduce antes de cortar.
+            if let Some(at) = lower_index_to_original(artist, index) {
+                cut = cut.min(at);
+            }
         }
     }
     tidy(&artist[..cut])
+}
+
+/// Traduce un índice de bytes de `text.to_lowercase()` a un índice de `text`.
+fn lower_index_to_original(text: &str, index: usize) -> Option<usize> {
+    let mut lower = 0usize;
+    for (pos, ch) in text.char_indices() {
+        if lower == index {
+            return Some(pos);
+        }
+        if lower > index {
+            return None;
+        }
+        lower += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+    }
+    (lower == index).then_some(text.len())
 }
 
 /// Parte "Artista - Canción" de un título de YouTube. Solo devuelve el corte si
@@ -620,7 +640,7 @@ pub fn is_curator_artist(artist: &str) -> bool {
     ];
     CURATOR_WORDS
         .iter()
-        .any(|needle| has_phrase(&words, *needle))
+        .any(|needle| has_phrase(&words, needle))
 }
 
 /// `true` cuando el texto empieza por un marcador de versión: "Live at…",

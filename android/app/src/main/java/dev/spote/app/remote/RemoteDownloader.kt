@@ -33,6 +33,8 @@ import java.util.concurrent.TimeUnit
  */
 object RemoteDownloader {
 
+    /** Tope de una descarga de audio (200 MB sobra para una pista). */
+    private const val MAX_BYTES = 200L * 1024 * 1024
     private const val BUFFER_SIZE = 64 * 1024
     private const val PROGRESS_STEP = 0.005f
     private const val MAX_BASE_LENGTH = 80
@@ -139,6 +141,14 @@ object RemoteDownloader {
                                 if (read == -1) break
                                 output.write(buffer, 0, read)
                                 written += read
+                                // Sin tope, una respuesta chunked (contentLength
+                                // -1) o un manifiesto disfrazado de audio llenaba
+                                // `filesDir` hasta el ENOSPC.
+                                if (written > MAX_BYTES) {
+                                    throw IOException(
+                                        "Download too large (> ${MAX_BYTES / (1024 * 1024)} MB)",
+                                    )
+                                }
                                 if (totalBytes > 0L) {
                                     reportProgress(written.toFloat() / totalBytes.toFloat())
                                 }

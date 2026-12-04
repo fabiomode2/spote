@@ -289,15 +289,15 @@ impl Analyzer {
         let normalizer = 2.0 / self.window.iter().sum::<f32>();
 
         let mut raw = [0.0f32; BANDS];
-        for (i, (a, b)) in self.edges.iter().enumerate() {
+        for (slot, (a, b)) in raw.iter_mut().zip(self.edges.iter()) {
             let mut peak = 0.0f32;
-            for bin in *a..*b {
-                let value = buffer[bin].norm() * normalizer;
+            for bin in buffer.get(*a..*b).unwrap_or_default() {
+                let value = bin.norm() * normalizer;
                 if value > peak {
                     peak = value;
                 }
             }
-            raw[i] = peak;
+            *slot = peak;
         }
 
         // AGC: normaliza a un pico objetivo para que una canción masterizada
@@ -312,14 +312,10 @@ impl Analyzer {
 
         let attack = 1.0 - (-dt / 0.030).exp();
         let release = 1.0 - (-dt / 0.200).exp();
-        for i in 0..BANDS {
-            let target = (raw[i] * self.gain).clamp(0.0, 1.0);
-            let coefficient = if target > self.bands[i] {
-                attack
-            } else {
-                release
-            };
-            self.bands[i] += (target - self.bands[i]) * coefficient;
+        for (band, value) in self.bands.iter_mut().zip(raw.iter()) {
+            let target = (*value * self.gain).clamp(0.0, 1.0);
+            let coefficient = if target > *band { attack } else { release };
+            *band += (target - *band) * coefficient;
         }
 
         // Familias de instrumentos: bombo, caja, charles y voz. Cada una tiene
@@ -352,7 +348,7 @@ impl Analyzer {
                         if self.kick_intervals.len() > 10 {
                             self.kick_intervals.remove(0);
                         }
-                        let mut sorted: Vec<f32> = self.kick_intervals.iter().copied().collect();
+                        let mut sorted: Vec<f32> = self.kick_intervals.to_vec();
                         sorted.sort_by(|a, b| a.total_cmp(b));
                         let median = sorted[sorted.len() / 2].max(0.2);
                         let bpm = (60.0 / median).clamp(50.0, 210.0);
@@ -373,9 +369,10 @@ impl Analyzer {
         self.silent = self.energy < 0.004 && peak < 1e-3;
 
         // Osciloscopio: 256 muestras equiespaciadas del ring.
-        for i in 0..WAVE {
-            let idx = (i * WINDOW / WAVE).min(WINDOW - 1);
-            self.waveform[i] = samples[idx].clamp(-1.0, 1.0);
+        let stride = WINDOW / WAVE;
+        for (i, slot) in self.waveform.iter_mut().enumerate().take(WAVE) {
+            let idx = (i * stride).min(WINDOW - 1);
+            *slot = samples[idx].clamp(-1.0, 1.0);
         }
 
         // Beat: energía por encima de su media reciente, con cooldown.
@@ -479,6 +476,15 @@ struct Source {
     consumed_secs: f64,
 }
 
+/// Mata el proceso de audio **y lo recolecta**: sin `wait()` cada `ffmpeg`
+/// quedaba como zombi hasta que muriera spote.
+fn stop_source(source: &mut Option<Source>) {
+    if let Some(mut src) = source.take() {
+        let _ = src.child.kill();
+        let _ = src.child.wait();
+    }
+}
+
 fn worker(rx: Receiver<Cmd>, shared: Arc<RwLock<AudioFrame>>, active: Arc<AtomicBool>) {
     let mut analyzer = Analyzer::new(RATE);
     let mut source: Option<Source> = None;
@@ -491,30 +497,22 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<RwLock<AudioFrame>>, active: Arc<Atomic
         loop {
             match rx.try_recv() {
                 Ok(Cmd::Quit) => {
-                    if let Some(mut src) = source.take() {
-                        let _ = src.child.kill();
-                    }
+                    stop_source(&mut source);
                     return;
                 }
                 Ok(Cmd::Stop) => {
-                    if let Some(mut src) = source.take() {
-                        let _ = src.child.kill();
-                    }
+                    stop_source(&mut source);
                     active.store(false, Ordering::Relaxed);
                     queued.clear();
                 }
                 Ok(Cmd::File { path, start_secs }) => {
-                    if let Some(mut src) = source.take() {
-                        let _ = src.child.kill();
-                    }
+                    stop_source(&mut source);
                     queued.clear();
                     source = spawn_ffmpeg(&path, start_secs);
                     active.store(source.is_some(), Ordering::Relaxed);
                 }
                 Ok(Cmd::System) => {
-                    if let Some(mut src) = source.take() {
-                        let _ = src.child.kill();
-                    }
+                    stop_source(&mut source);
                     queued.clear();
                     source = spawn_parec();
                     active.store(source.is_some(), Ordering::Relaxed);
@@ -529,11 +527,8 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<RwLock<AudioFrame>>, active: Arc<Atomic
 
         // 2. Muestras.
         if let Some(src) = source.as_mut() {
-            loop {
-                match src.chunks.try_recv() {
-                    Ok(chunk) => queued.push_back(chunk),
-                    Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
-                }
+            while let Ok(chunk) = src.chunks.try_recv() {
+                queued.push_back(chunk);
             }
             // Ritmo real: no consumir más audio del que ha pasado en el reloj.
             if src.paced {
@@ -664,13 +659,14 @@ fn read_pcm(mut stdout: impl std::io::Read, tx: std::sync::mpsc::SyncSender<Vec<
                     samples.push(value);
                     bytes = &bytes[1..];
                 }
-                let chunks = bytes.chunks_exact(2);
-                let remainder = chunks.remainder();
-                for pair in chunks {
-                    samples.push(i16::from_le_bytes([pair[0], pair[1]]));
-                }
-                if let Some(&last) = remainder.first() {
-                    carry = Some(last);
+                for pair in bytes.chunks(2) {
+                    match pair {
+                        [low, high] => samples.push(i16::from_le_bytes([*low, *high])),
+                        // Longitud impar: el byte suelto se guarda para el
+                        // siguiente bloque (no se pierde la muestra).
+                        [last] => carry = Some(*last),
+                        _ => {}
+                    }
                 }
                 if !samples.is_empty() && tx.send(samples).is_err() {
                     return;

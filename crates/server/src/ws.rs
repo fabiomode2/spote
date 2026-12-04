@@ -19,12 +19,18 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use spote_protocol::{ClientMsg, ControlRequest, Presence, ServerMsg, User};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::Sender;
 use uuid::Uuid;
 
 use crate::{auth::AuthUser, error::AppError, service, service::ReadyOutcome, state::AppState};
 
 /// Un chat de 2.000 caracteres o un `TrackRef` con carátula caben de sobra.
+/// Mensajes en vuelo por conexión antes de descartar. 64 sobra para presencia,
+/// chat y cola; si se llena, el cliente no está leyendo.
+const WS_OUTBOUND_CAPACITY: usize = 64;
+/// Tope de escritura en el socket: un peer atascado cae por aquí.
+const WS_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
 const MAX_WS_MESSAGE_BYTES: usize = 64 * 1024;
 /// El cliente manda ping cada 10 s; 90 s sin nada es una conexión muerta.
 const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
@@ -50,7 +56,10 @@ pub async fn upgrade(
 
 async fn handle(state: AppState, user: User, socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<ServerMsg>();
+    // Canal **acotado**: con uno sin límite, un cliente que no lee hacía crecer
+    // la cola con cada broadcast hasta tumbar el proceso (y el `sink.send`
+    // bloqueado desactivaba el timeout de idle).
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<ServerMsg>(WS_OUTBOUND_CAPACITY);
     let conn_id = Uuid::new_v4().to_string();
 
     let initial = match state.db.load_presence(&user.id) {
@@ -95,18 +104,18 @@ async fn handle(state: AppState, user: User, socket: WebSocket) {
                         match serde_json::from_str::<ClientMsg>(text.as_str()) {
                             Ok(client_msg) => {
                                 if let Err(error) = handle_client_msg(&state, &user, &conn_id, &tx, &mut gates, client_msg) {
-                                    let _ = tx.send(ServerMsg::Error { message: error.message().to_string() });
+                                    let _ = tx.try_send(ServerMsg::Error { message: error.message().to_string() });
                                 }
                             }
                             Err(error) => {
-                                let _ = tx.send(ServerMsg::Error {
+                                let _ = tx.try_send(ServerMsg::Error {
                                     message: format!("invalid message: {error}"),
                                 });
                             }
                         }
                     }
                     Message::Binary(_) => {
-                        let _ = tx.send(ServerMsg::Error {
+                        let _ = tx.try_send(ServerMsg::Error {
                             message: "binary frames not supported".to_string(),
                         });
                     }
@@ -118,8 +127,18 @@ async fn handle(state: AppState, user: User, socket: WebSocket) {
                 let Some(server_msg) = outgoing else { break };
                 match serde_json::to_string(&server_msg) {
                     Ok(json) => {
-                        if sink.send(Message::Text(json.into())).await.is_err() {
-                            break;
+                        // Un peer que deja de leer bloquea `send` para siempre;
+                        // sin timeout, el `select!` no vuelve a evaluar el idle.
+                        let sent =
+                            tokio::time::timeout(WS_WRITE_TIMEOUT, sink.send(Message::Text(json.into())))
+                                .await;
+                        match sent {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => break,
+                            Err(_) => {
+                                tracing::debug!(user = %user.name, "ws lento: se cierra");
+                                break;
+                            }
                         }
                     }
                     Err(error) => tracing::error!(%error, "no se pudo serializar un mensaje WS"),
@@ -148,7 +167,7 @@ fn handle_client_msg(
     state: &AppState,
     user: &User,
     conn_id: &str,
-    tx: &UnboundedSender<ServerMsg>,
+    tx: &Sender<ServerMsg>,
     gates: &mut Gates,
     msg: ClientMsg,
 ) -> Result<(), AppError> {
@@ -159,14 +178,14 @@ fn handle_client_msg(
         } => {
             service::validate_text("device", &device, 64)?;
             tracing::info!(user = %user.name, device = %device, "hello");
-            let _ = tx.send(ServerMsg::Welcome {
+            let _ = tx.try_send(ServerMsg::Welcome {
                 server_time: service::now_ms(),
                 user: user.clone(),
             });
             service::touch_presence(state, user, now_playing, false, true)?;
         }
         ClientMsg::Ping { t0 } => {
-            let _ = tx.send(ServerMsg::Pong {
+            let _ = tx.try_send(ServerMsg::Pong {
                 t0,
                 t1: service::now_ms(),
             });
@@ -185,21 +204,24 @@ fn handle_client_msg(
         ClientMsg::Join { room } => {
             if let Some(previous) = state.hub.active_room(conn_id) {
                 if previous != room {
+                    // Solo se desuscribe **esta conexión**. Borrar la
+                    // pertenencia (`service::leave_room`) expulsaba al usuario
+                    // de su sala privada al cambiar de pestaña, y el error se
+                    // descartaba sin dejar rastro.
                     state.hub.leave_room(conn_id, &previous);
-                    let _ = service::leave_room(state, &user.id, &previous);
                 }
             }
             let joined = service::join_room(state, user, &room)?;
             state.hub.join_room(conn_id, &room);
-            let _ = tx.send(ServerMsg::RoomState {
+            let _ = tx.try_send(ServerMsg::RoomState {
                 state: joined.state,
                 members: joined.members,
             });
-            let _ = tx.send(ServerMsg::Queue {
+            let _ = tx.try_send(ServerMsg::Queue {
                 items: state.db.queue_list(&room)?,
             });
             for msg in state.db.chat_history(&room, service::CHAT_HISTORY_LIMIT)? {
-                let _ = tx.send(ServerMsg::Chat { msg });
+                let _ = tx.try_send(ServerMsg::Chat { msg });
             }
             tracing::info!(user = %user.name, room = %room, "entra en sala");
         }

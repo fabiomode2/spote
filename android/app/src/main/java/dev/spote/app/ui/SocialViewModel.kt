@@ -82,12 +82,21 @@ class SocialViewModel(application: Application) : AndroidViewModel(application) 
     private val _notices = MutableStateFlow<String?>(null)
     val notices: StateFlow<String?> = _notices.asStateFlow()
 
+    /**
+     * Enlace `spote://setup` recibido y **sin aplicar**. Cualquier app o web
+     * puede lanzar ese intent (MainActivity es exported), así que sobrescribir
+     * servidor y clave sin confirmar dejaba la cuenta apuntando a un servidor
+     * ajeno con un solo clic.
+     */
+    private val _pendingSetup = MutableStateFlow<SetupLink?>(null)
+    val pendingSetup: StateFlow<SetupLink?> = _pendingSetup.asStateFlow()
+
     init {
         ProfileStore.init(application)
         viewModelScope.launch {
             SetupLinkBus.current.collect { link ->
                 if (link == null) return@collect
-                applySetupLink(link)
+                _pendingSetup.value = link
                 SetupLinkBus.clear()
             }
         }
@@ -97,7 +106,19 @@ class SocialViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    /** Un QR/enlace `spote://setup` configura el servidor y entra solo. */
+    /** El usuario aceptó el enlace pendiente: se aplica y se entra. */
+    fun confirmPendingSetup() {
+        val link = _pendingSetup.value ?: return
+        _pendingSetup.value = null
+        applySetupLink(link)
+    }
+
+    /** El usuario rechazó el enlace: no se toca nada. */
+    fun dismissPendingSetup() {
+        _pendingSetup.value = null
+    }
+
+    /** Aplica un enlace `spote://setup` ya confirmado por el usuario. */
     private fun applySetupLink(link: SetupLink) {
         ActionLog.log("setup.link", "server" to link.serverUrl, "name" to link.name)
         eventsJob?.cancel()

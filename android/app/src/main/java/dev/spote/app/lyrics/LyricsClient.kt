@@ -555,11 +555,15 @@ class LyricsClient(context: Context) {
         return lines.joinToString("\n")
     }
 
+    // Compiladas una vez (se llaman por línea de letra).
+    private val MARKS = Regex("\\p{M}+")
+    private val NON_ALNUM = Regex("[^a-z0-9]+")
+
     private fun normalizeText(value: String): String =
         Normalizer.normalize(value, Normalizer.Form.NFD)
-            .replace(Regex("\\p{M}+"), "")
+            .replace(MARKS, "")
             .lowercase(Locale.ROOT)
-            .replace(Regex("[^a-z0-9]+"), " ")
+            .replace(NON_ALNUM, " ")
             .trim()
 
     private fun nfc(value: String): String =

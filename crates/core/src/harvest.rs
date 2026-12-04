@@ -338,7 +338,7 @@ where
         position += options.step_ms;
         cycles += 1;
         // Cada 40 saltos, refrescar el mapa: las asignaciones se mueven.
-        if cycles % 40 == 0 {
+        if cycles.is_multiple_of(40) {
             all_regions = read_regions(pid);
             hot.clear();
         }

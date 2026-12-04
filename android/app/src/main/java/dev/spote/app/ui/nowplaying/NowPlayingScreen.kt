@@ -474,10 +474,11 @@ private fun LyricsOverlay(
         if (!player.lyricsSynced) -1
         else player.lyrics.indexOfLast { it.startMs <= player.positionMs }
     }
-    val startIndex = 0
     LaunchedEffect(activeIndex) {
-        if (player.lyricsSynced && activeIndex >= 0) {
-            listState.animateScrollToItem((activeIndex - 3).coerceAtLeast(startIndex))
+        // Sin comprobar el arrastre del usuario, cada cambio de línea devolvía la
+        // lista arriba mientras intentaba leer más abajo.
+        if (player.lyricsSynced && activeIndex >= 0 && !listState.isScrollInProgress) {
+            listState.animateScrollToItem((activeIndex - 3).coerceAtLeast(0))
         }
     }
 

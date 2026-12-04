@@ -4017,8 +4017,7 @@ dependencies = [
  "anyhow",
  "dirs",
  "image",
- "percent-encoding",
- "rand 0.9.5",
+ "libc",
  "reqwest",
  "rusqlite",
  "rustfft",
@@ -4032,7 +4031,6 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
- "uuid",
  "webpki-root-certs",
  "zbus",
 ]

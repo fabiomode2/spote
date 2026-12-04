@@ -146,6 +146,10 @@ impl App {
                                 self.drag_ratio = Some(ratio);
                                 let target = (self.now.duration_ms as f32 * ratio) as u64;
                                 self.seek_to(target);
+                                // Sin este `return`, el `perform(action)` del
+                                // final repetía el seek con el `ms` viejo del
+                                // hitbox (dos `player.seek` y dos `ffmpeg`).
+                                return;
                             }
                         }
                     }
@@ -253,7 +257,7 @@ impl App {
                         }
                         _ => {}
                     }
-                    self.cfg.save().ok();
+                    self.save_config();
                     return;
                 }
                 if self.dragging_volume {
@@ -288,12 +292,13 @@ impl App {
                         .map(|(rect, _)| *rect)
                     {
                         if rect.width > 0 {
-                            let ratio = ((mouse.column.saturating_sub(rect.x)) as f32
-                                / rect.width as f32)
-                                .clamp(0.0, 1.0);
-                            self.drag_ratio = Some(ratio);
-                            let target = (self.now.duration_ms as f32 * ratio) as u64;
-                            self.seek_to(target);
+                            // Durante el arrastre solo se mueve el indicador:
+                            // cada `seek_to` decodifica el fichero con un
+                            // `ffmpeg` nuevo y se lanzaban decenas por segundo.
+                            self.drag_ratio = Some(
+                                ((mouse.column.saturating_sub(rect.x)) as f32 / rect.width as f32)
+                                    .clamp(0.0, 1.0),
+                            );
                         }
                     }
                 }
@@ -301,6 +306,12 @@ impl App {
             MouseEventKind::Up(MouseButton::Left) => {
                 if self.dragging_volume {
                     self.persist_volume();
+                }
+                if self.dragging_seek {
+                    if let Some(ratio) = self.drag_ratio {
+                        let target = (self.now.duration_ms as f32 * ratio) as u64;
+                        self.seek_to(target);
+                    }
                 }
                 self.dragging_seek = false;
                 self.dragging_volume = false;
@@ -380,7 +391,6 @@ impl App {
                         self.lyrics_scroll.set_target(index as f32);
                     }
                 }
-                self.needs_redraw = true;
             }
             Action::Volume(volume) => self.set_volume(volume),
             Action::VolumeTrack => {
@@ -393,13 +403,13 @@ impl App {
                 self.show_viz = true;
                 self.cycle_viz(1);
                 self.cfg.ui.viz = self.viz.preset_name().to_string();
-                self.cfg.save().ok();
+                self.save_config();
             }
             Action::VizPrev => {
                 self.show_viz = true;
                 self.cycle_viz(-1);
                 self.cfg.ui.viz = self.viz.preset_name().to_string();
-                self.cfg.save().ok();
+                self.save_config();
             }
             Action::AudioBand(_)
             | Action::AudioBandSet(_)
@@ -416,7 +426,7 @@ impl App {
                 self.effects_selected = index.min(crate::viz::PRESETS.len().saturating_sub(1));
                 self.viz.set_preset(index);
                 self.cfg.ui.viz = self.viz.preset_name().to_string();
-                self.cfg.save().ok();
+                self.save_config();
             }
             Action::VizToggleEffect(index) => {
                 if let Some(preset) = crate::viz::PRESETS.get(index) {
@@ -434,12 +444,10 @@ impl App {
                     self.show_viz = true;
                     self.viz.paused = false;
                 }
-                self.needs_redraw = true;
             }
             Action::VizToggle => {
                 self.show_viz = !self.show_viz;
                 self.viz.paused = !self.show_viz;
-                self.needs_redraw = true;
             }
             Action::ArtMode => {
                 let next = self.art_mode.next();
@@ -462,7 +470,6 @@ impl App {
                 } else {
                     Fullscreen::Art
                 };
-                self.needs_redraw = true;
             }
             Action::SelectRow(index) => {
                 self.selected = index.min(self.view.len().saturating_sub(1));
@@ -578,19 +585,16 @@ impl App {
                 self.tab = Tab::Library;
                 self.lib_search_focus = true;
                 self.focus = Pane::Center;
-                self.needs_redraw = true;
             }
             Action::AlbumSearch => {
                 self.tab = Tab::Albums;
                 self.album_search_focus = true;
                 self.focus = Pane::Center;
-                self.needs_redraw = true;
             }
             Action::SettingsSearch => {
                 self.tab = Tab::Settings;
                 self.settings_search_focus = true;
                 self.focus = Pane::Center;
-                self.needs_redraw = true;
             }
             Action::NewPlaylist => self.open_playlist_form(),
             Action::ImportPlaylist => self.open_import_playlist(),

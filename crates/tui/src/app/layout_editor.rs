@@ -158,7 +158,7 @@ impl App {
             }
             _ => self.adjust_layout(1),
         }
-        self.cfg.save().ok();
+        self.save_config();
     }
 
     fn adjust_layout(&mut self, delta: i32) {
@@ -200,15 +200,13 @@ impl App {
             }
         }
         self.vcenter = self.cfg.ui.layout.vcenter;
-        self.cfg.save().ok();
-        self.needs_redraw = true;
+        self.save_config();
     }
 
     fn reset_layout(&mut self) {
         self.cfg.ui.layout = LayoutCfg::default();
         self.vcenter = self.cfg.ui.layout.vcenter;
-        self.cfg.save().ok();
-        self.needs_redraw = true;
+        self.save_config();
         self.toast("diseño restaurado", ToastKind::Ok);
     }
 }

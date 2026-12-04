@@ -106,6 +106,12 @@ struct SourceEntry {
     path: Option<PathBuf>,
 }
 
+/// Topes de la caché de arte: cada entrada guarda una `DynamicImage` decodificada
+/// o un PNG de hasta ~100 KB, así que sin tope la sesión crecía sin techo.
+const MAX_CACHED_SOURCES: usize = 48;
+const MAX_CACHED_RENDERS: usize = 256;
+const MAX_CACHED_PNGS: usize = 128;
+
 #[derive(Default)]
 struct ArtCache {
     sources: HashMap<String, SourceEntry>,
@@ -125,6 +131,9 @@ impl ArtCache {
         palette: Palette,
         path: Option<PathBuf>,
     ) {
+        if self.sources.len() >= MAX_CACHED_SOURCES && !self.sources.contains_key(&key) {
+            self.sources.clear();
+        }
         self.sources.insert(
             key,
             SourceEntry {
@@ -140,6 +149,9 @@ impl ArtCache {
     }
 
     fn put_render(&mut self, key: &str, mode: ArtMode, w: u16, h: u16, art: CoverArt) {
+        if self.renders.len() >= MAX_CACHED_RENDERS {
+            self.renders.clear();
+        }
         self.renders
             .insert((key.to_string(), mode, w, h), art);
     }
@@ -151,6 +163,9 @@ impl ArtCache {
     }
 
     fn put_png(&mut self, kind: &str, key: &str, w: u16, h: u16, png: Vec<u8>) {
+        if self.pngs.len() >= MAX_CACHED_PNGS {
+            self.pngs.clear();
+        }
         self.pngs
             .insert((kind.to_string(), key.to_string(), w, h), png);
     }
@@ -359,11 +374,10 @@ fn process(request: &ArtRequest, client: Option<&reqwest::blocking::Client>, cac
                 let thumb = source
                     .image
                     .resize_to_fill(192, 192, image::imageops::FilterType::Lanczos3);
-                encode_png(&thumb).map(|png| {
+                encode_png(&thumb).inspect(|png| {
                     if let Ok(mut cache) = cache.lock() {
                         cache.put_png("thumb", &source_key, 192, 192, png.clone());
                     }
-                    png
                 })
             }
         };
@@ -420,7 +434,7 @@ fn process(request: &ArtRequest, client: Option<&reqwest::blocking::Client>, cac
             Some(png) => Some(png),
             None => {
                 let (fitted, target) = resize_to_fit(&source.image, request.w, request.h);
-                encode_png(&fitted).map(|png| {
+                encode_png(&fitted).inspect(|png| {
                     if let Ok(mut cache) = cache.lock() {
                         cache.put_png(
                             "artist",
@@ -431,7 +445,6 @@ fn process(request: &ArtRequest, client: Option<&reqwest::blocking::Client>, cac
                         );
                     }
                     let _ = target;
-                    png
                 })
             }
         };
@@ -792,215 +805,6 @@ pub(crate) fn lrc_stamp(ms: u64) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Spotify (MPRIS)
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lrc_roundtrip_keeps_times_and_drops_offsets() {
-        // El proveedor hornea su offset en las líneas; el ajuste de usuario se
-        // guarda aparte. Serializar un `[offset:]` lo aplicaría otra vez al
-        // recargar la caché.
-        let doc = spote_core::lyrics::parse_lrc("[offset:+500]\n[00:10.00]hola\n[00:12.50]adios");
-        assert_eq!(doc.lines[0].start_ms, 9_500);
-        let text = doc_to_lrc(&doc);
-        assert!(!text.contains("[offset:"), "{text}");
-        let reloaded = spote_core::lyrics::parse_lrc(&text);
-        let starts: Vec<u64> = reloaded.lines.iter().map(|line| line.start_ms).collect();
-        assert_eq!(starts, vec![9_500, 12_000]);
-        assert_eq!(reloaded.offset_ms, 0);
-        assert!(
-            reloaded.lines.iter().all(|line| !line.words_exact),
-            "las palabras sintetizadas no deben volverse exactas al cachear"
-        );
-    }
-
-    #[test]
-    fn lrc_cache_never_writes_sixty_seconds() {
-        for (ms, expected) in [
-            (59_994, "[00:59.99]"),
-            (59_999, "[01:00.00]"),
-            (119_999, "[02:00.00]"),
-        ] {
-            let doc = spote_core::lyrics::LyricsDoc {
-                lines: vec![spote_core::lyrics::LyricLine {
-                    start_ms: ms,
-                    end_ms: ms + 500,
-                    text: "línea".into(),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            };
-            let text = doc_to_lrc(&doc);
-            assert!(text.starts_with(expected), "{ms}: {text}");
-            let reloaded = spote_core::lyrics::parse_lrc(&text);
-            assert_eq!(reloaded.lines.len(), 1, "{ms}: {text}");
-        }
-    }
-
-    #[test]
-    fn lrc_roundtrip_keeps_real_word_timings() {
-        let doc = spote_core::lyrics::parse_lrc(
-            "[00:10.00]<00:10.00>hola <00:10.50>mundo\n[00:15.00]fin",
-        );
-        assert!(doc.lines[0].words_exact);
-        let text = doc_to_lrc(&doc);
-        assert!(text.contains("<00:10.00>"), "{text}");
-        let reloaded = spote_core::lyrics::parse_lrc(&text);
-        assert!(reloaded.lines[0].words_exact);
-        assert_eq!(reloaded.lines[0].words[0].start_ms, 10_000);
-    }
-
-    /// PNG de prueba en disco: una imagen de 64x40 que no cabe en el hueco.
-    fn test_image_file(name: &str) -> std::path::PathBuf {
-        let path = std::env::temp_dir().join(format!("spote-{name}-{}.png", std::process::id()));
-        let img = image::RgbImage::from_fn(64, 40, |x, y| {
-            image::Rgb([(x * 3) as u8, (y * 5) as u8, 0x80])
-        });
-        let mut png = Vec::new();
-        image::DynamicImage::ImageRgb8(img)
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
-        std::fs::write(&path, png).unwrap();
-        path
-    }
-
-    #[test]
-    fn artist_request_builds_png_at_cell_resolution() {
-        let path = test_image_file("artist-png");
-        let cache = Arc::new(Mutex::new(ArtCache::default()));
-        let response = process(
-            &ArtRequest {
-                key: "artist:test".into(),
-                url: None,
-                local: Some(path.clone()),
-                prefer_url: false,
-                w: 24,
-                h: 12,
-                mode: ArtMode::Plain,
-                kind: ArtKind::Artist,
-            },
-            None,
-            &cache,
-        );
-        let _ = std::fs::remove_file(&path);
-        assert!(response.error.is_none(), "{:?}", response.error);
-        // 8x16 px por celda: 24x12 celdas -> 192x192 px, recorte central.
-        assert_eq!(response.png_size, Some((192, 192)));
-        let png = response.png.expect("sin PNG de artista");
-        let decoded = decode_image(&png).expect("PNG inválido");
-        assert_eq!((decoded.width(), decoded.height()), (192, 192));
-        assert!(
-            response.palette.is_none(),
-            "la ficha de artista no debe tocar el tema"
-        );
-        let art = response.art.expect("sin fallback half-block");
-        assert_eq!((art.w, art.h), (24, 12));
-    }
-
-    #[test]
-    fn prefer_url_falls_back_to_local_when_remote_fails() {
-        let path = test_image_file("prefer-url");
-        let cache = Arc::new(Mutex::new(ArtCache::default()));
-        let response = process(
-            &ArtRequest {
-                key: "prefer-url".into(),
-                url: Some("file:///nonexistent/spote-cover.png".into()),
-                local: Some(path.clone()),
-                prefer_url: true,
-                w: 24,
-                h: 12,
-                mode: ArtMode::Plain,
-                kind: ArtKind::Artist,
-            },
-            None,
-            &cache,
-        );
-        let _ = std::fs::remove_file(&path);
-        assert!(
-            response.png.is_some(),
-            "sin respaldo local: {:?}",
-            response.error
-        );
-        assert_eq!(response.art_path.as_deref(), Some(path.as_path()));
-        assert!(response.error.is_none());
-    }
-
-    #[test]
-    fn art_worker_outputs_png_for_big_plain_cover() {
-        let path = std::path::Path::new("/tmp/cover.img");
-        if !path.exists() {
-            return;
-        }
-        let worker = ArtWorker::start();
-        worker.request(ArtRequest {
-            key: "test-png".into(),
-            url: None,
-            local: Some(path.to_path_buf()),
-            prefer_url: false,
-            w: 60,
-            h: 30,
-            mode: ArtMode::Plain,
-            kind: ArtKind::Main,
-        });
-        let start = std::time::Instant::now();
-        let mut response = None;
-        while start.elapsed() < std::time::Duration::from_secs(5) {
-            if let Some(value) = worker.try_recv() {
-                response = Some(value);
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let response = response.expect("el worker no respondió");
-        assert!(
-            response.png.is_some(),
-            "no generó PNG: {:?}",
-            response.error
-        );
-    }
-
-    #[test]
-    fn art_worker_renders_from_a_local_file() {
-        let path = std::path::Path::new("/tmp/spote-demo/Tame Impala/The Slow Rush/cover.jpg");
-        if !path.exists() {
-            return;
-        }
-        let worker = ArtWorker::start();
-        worker.request(ArtRequest {
-            key: "test".into(),
-            url: None,
-            local: Some(path.to_path_buf()),
-            prefer_url: false,
-            w: 60,
-            h: 20,
-            mode: ArtMode::Dither,
-            kind: ArtKind::Main,
-        });
-        let start = std::time::Instant::now();
-        let mut response = None;
-        while start.elapsed() < std::time::Duration::from_secs(5) {
-            if let Some(value) = worker.try_recv() {
-                response = Some(value);
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        let response = response.expect("el worker no respondió");
-        assert!(response.error.is_none(), "error: {:?}", response.error);
-        assert!(response.palette.is_some());
-        let art = response.art.expect("sin arte");
-        assert_eq!(art.w, 60);
-        assert_eq!(art.h, 20);
-        let drawn = art.cells.iter().filter(|cell| cell.ch != ' ').count();
-        assert!(drawn > 100, "drawn={drawn}");
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Perfiles de artista y metadatos de Spotify/Deezer
 // ---------------------------------------------------------------------------
 
@@ -1338,5 +1142,214 @@ impl SongMapWorker {
 
     pub fn try_recv(&self) -> Option<SongMapEvent> {
         self.events.try_recv().ok()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Spotify (MPRIS)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lrc_roundtrip_keeps_times_and_drops_offsets() {
+        // El proveedor hornea su offset en las líneas; el ajuste de usuario se
+        // guarda aparte. Serializar un `[offset:]` lo aplicaría otra vez al
+        // recargar la caché.
+        let doc = spote_core::lyrics::parse_lrc("[offset:+500]\n[00:10.00]hola\n[00:12.50]adios");
+        assert_eq!(doc.lines[0].start_ms, 9_500);
+        let text = doc_to_lrc(&doc);
+        assert!(!text.contains("[offset:"), "{text}");
+        let reloaded = spote_core::lyrics::parse_lrc(&text);
+        let starts: Vec<u64> = reloaded.lines.iter().map(|line| line.start_ms).collect();
+        assert_eq!(starts, vec![9_500, 12_000]);
+        assert_eq!(reloaded.offset_ms, 0);
+        assert!(
+            reloaded.lines.iter().all(|line| !line.words_exact),
+            "las palabras sintetizadas no deben volverse exactas al cachear"
+        );
+    }
+
+    #[test]
+    fn lrc_cache_never_writes_sixty_seconds() {
+        for (ms, expected) in [
+            (59_994, "[00:59.99]"),
+            (59_999, "[01:00.00]"),
+            (119_999, "[02:00.00]"),
+        ] {
+            let doc = spote_core::lyrics::LyricsDoc {
+                lines: vec![spote_core::lyrics::LyricLine {
+                    start_ms: ms,
+                    end_ms: ms + 500,
+                    text: "línea".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let text = doc_to_lrc(&doc);
+            assert!(text.starts_with(expected), "{ms}: {text}");
+            let reloaded = spote_core::lyrics::parse_lrc(&text);
+            assert_eq!(reloaded.lines.len(), 1, "{ms}: {text}");
+        }
+    }
+
+    #[test]
+    fn lrc_roundtrip_keeps_real_word_timings() {
+        let doc = spote_core::lyrics::parse_lrc(
+            "[00:10.00]<00:10.00>hola <00:10.50>mundo\n[00:15.00]fin",
+        );
+        assert!(doc.lines[0].words_exact);
+        let text = doc_to_lrc(&doc);
+        assert!(text.contains("<00:10.00>"), "{text}");
+        let reloaded = spote_core::lyrics::parse_lrc(&text);
+        assert!(reloaded.lines[0].words_exact);
+        assert_eq!(reloaded.lines[0].words[0].start_ms, 10_000);
+    }
+
+    /// PNG de prueba en disco: una imagen de 64x40 que no cabe en el hueco.
+    fn test_image_file(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("spote-{name}-{}.png", std::process::id()));
+        let img = image::RgbImage::from_fn(64, 40, |x, y| {
+            image::Rgb([(x * 3) as u8, (y * 5) as u8, 0x80])
+        });
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&path, png).unwrap();
+        path
+    }
+
+    #[test]
+    fn artist_request_builds_png_at_cell_resolution() {
+        let path = test_image_file("artist-png");
+        let cache = Arc::new(Mutex::new(ArtCache::default()));
+        let response = process(
+            &ArtRequest {
+                key: "artist:test".into(),
+                url: None,
+                local: Some(path.clone()),
+                prefer_url: false,
+                w: 24,
+                h: 12,
+                mode: ArtMode::Plain,
+                kind: ArtKind::Artist,
+            },
+            None,
+            &cache,
+        );
+        let _ = std::fs::remove_file(&path);
+        assert!(response.error.is_none(), "{:?}", response.error);
+        // 8x16 px por celda: 24x12 celdas -> 192x192 px, recorte central.
+        assert_eq!(response.png_size, Some((192, 192)));
+        let png = response.png.expect("sin PNG de artista");
+        let decoded = decode_image(&png).expect("PNG inválido");
+        assert_eq!((decoded.width(), decoded.height()), (192, 192));
+        assert!(
+            response.palette.is_none(),
+            "la ficha de artista no debe tocar el tema"
+        );
+        let art = response.art.expect("sin fallback half-block");
+        assert_eq!((art.w, art.h), (24, 12));
+    }
+
+    #[test]
+    fn prefer_url_falls_back_to_local_when_remote_fails() {
+        let path = test_image_file("prefer-url");
+        let cache = Arc::new(Mutex::new(ArtCache::default()));
+        let response = process(
+            &ArtRequest {
+                key: "prefer-url".into(),
+                url: Some("file:///nonexistent/spote-cover.png".into()),
+                local: Some(path.clone()),
+                prefer_url: true,
+                w: 24,
+                h: 12,
+                mode: ArtMode::Plain,
+                kind: ArtKind::Artist,
+            },
+            None,
+            &cache,
+        );
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            response.png.is_some(),
+            "sin respaldo local: {:?}",
+            response.error
+        );
+        assert_eq!(response.art_path.as_deref(), Some(path.as_path()));
+        assert!(response.error.is_none());
+    }
+
+    #[test]
+    fn art_worker_outputs_png_for_big_plain_cover() {
+        let path = std::path::Path::new("/tmp/cover.img");
+        if !path.exists() {
+            return;
+        }
+        let worker = ArtWorker::start();
+        worker.request(ArtRequest {
+            key: "test-png".into(),
+            url: None,
+            local: Some(path.to_path_buf()),
+            prefer_url: false,
+            w: 60,
+            h: 30,
+            mode: ArtMode::Plain,
+            kind: ArtKind::Main,
+        });
+        let start = std::time::Instant::now();
+        let mut response = None;
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            if let Some(value) = worker.try_recv() {
+                response = Some(value);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let response = response.expect("el worker no respondió");
+        assert!(
+            response.png.is_some(),
+            "no generó PNG: {:?}",
+            response.error
+        );
+    }
+
+    #[test]
+    fn art_worker_renders_from_a_local_file() {
+        let path = std::path::Path::new("/tmp/spote-demo/Tame Impala/The Slow Rush/cover.jpg");
+        if !path.exists() {
+            return;
+        }
+        let worker = ArtWorker::start();
+        worker.request(ArtRequest {
+            key: "test".into(),
+            url: None,
+            local: Some(path.to_path_buf()),
+            prefer_url: false,
+            w: 60,
+            h: 20,
+            mode: ArtMode::Dither,
+            kind: ArtKind::Main,
+        });
+        let start = std::time::Instant::now();
+        let mut response = None;
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            if let Some(value) = worker.try_recv() {
+                response = Some(value);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let response = response.expect("el worker no respondió");
+        assert!(response.error.is_none(), "error: {:?}", response.error);
+        assert!(response.palette.is_some());
+        let art = response.art.expect("sin arte");
+        assert_eq!(art.w, 60);
+        assert_eq!(art.h, 20);
+        let drawn = art.cells.iter().filter(|cell| cell.ch != ' ').count();
+        assert!(drawn > 100, "drawn={drawn}");
     }
 }

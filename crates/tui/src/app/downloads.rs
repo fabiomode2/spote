@@ -22,7 +22,6 @@ impl App {
 
     /// Alta/actualización de una descarga. Se guarda el paso para que la sesión
     /// muestre qué está pasando aunque cambies de pestaña.
-
     pub fn track_download(&mut self, key: String, stage: String, percent: f32, failed: bool) {
         let percent = percent.clamp(0.0, 100.0);
         if let Some(info) = self.downloads.iter_mut().find(|info| info.key == key) {
@@ -63,7 +62,6 @@ impl App {
     }
 
     /// Descarga activa de una pista (para el badge de la fila).
-
     pub fn download_for(&self, key: &str) -> Option<&DownloadInfo> {
         self.downloads
             .iter()
@@ -71,7 +69,6 @@ impl App {
     }
 
     /// Tira las descargas terminadas que ya nadie necesita ver.
-
     pub(super) fn prune_downloads(&mut self) {
         let now = Instant::now();
         self.downloads.retain(|info| match info.finished_at {

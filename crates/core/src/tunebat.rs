@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 
 use crate::util::normalize;
@@ -196,13 +196,22 @@ pub fn lookup(
     Ok(None)
 }
 
+static HTTP: std::sync::OnceLock<std::result::Result<reqwest::blocking::Client, String>> =
+    std::sync::OnceLock::new();
+
+/// Un cliente por proceso: cada `lookup` reutiliza el pool de conexiones.
 fn client() -> Result<reqwest::blocking::Client> {
-    crate::crypto::install();
-    reqwest::blocking::Client::builder()
-        .timeout(TIMEOUT)
-        .user_agent(UA)
-        .build()
-        .context("cliente de tunebat")
+    match HTTP.get_or_init(|| {
+        crate::crypto::install();
+        reqwest::blocking::Client::builder()
+            .timeout(TIMEOUT)
+            .user_agent(UA)
+            .build()
+            .map_err(|err| err.to_string())
+    }) {
+        Ok(client) => Ok(client.clone()),
+        Err(err) => Err(anyhow!("cliente de tunebat: {err}")),
+    }
 }
 
 fn search(client: &reqwest::blocking::Client, term: &str) -> Result<Vec<Item>> {

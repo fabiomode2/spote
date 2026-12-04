@@ -8,7 +8,7 @@ impl App {
         }
         self.follow_spotify = true;
         self.cfg.ui.follow_spotify = true;
-        self.cfg.save().ok();
+        self.save_config();
         self.spotify_warned = false;
         self.last_spotify_poll = Instant::now();
         // El modo acompañante manda: nada de audio local sonando por debajo,
@@ -27,7 +27,7 @@ impl App {
     pub fn disable_spotify(&mut self) {
         self.follow_spotify = false;
         self.cfg.ui.follow_spotify = false;
-        self.cfg.save().ok();
+        self.save_config();
         self.spotify_worker = None;
         self.spectrum.stop();
         // Vuelve el modo local limpio: fuera la pista remota y fuera el
@@ -241,11 +241,10 @@ impl App {
             let drift = state.position_ms as i64 - self.now.position_ms as i64;
             let was_unknown = self.now.position_unknown;
             let was_playing = self.now.playing;
-            if changed || (state.position_known && (was_unknown || was_playing != state.playing)) {
-                self.now.position_ms = state.position_ms;
-                self.now.position_seen_ms = state.position_ms;
-                self.now.position_at = Instant::now();
-            } else if state.position_known && (drift.abs() > 1500 || drift < -700) {
+            let resync = changed
+                || (state.position_known
+                    && (was_unknown || was_playing != state.playing || drift.abs() > 1500 || drift < -700));
+            if resync {
                 self.now.position_ms = state.position_ms;
                 self.now.position_seen_ms = state.position_ms;
                 self.now.position_at = Instant::now();

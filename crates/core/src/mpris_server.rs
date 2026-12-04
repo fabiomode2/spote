@@ -17,7 +17,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -192,6 +192,9 @@ impl MprisServer {
             }
             Err(_) => {
                 drop(updates_tx);
+                // Sin join, el hilo seguía vivo con el nombre ya pedido y el
+                // siguiente `start()` fallaba con «¿otra instancia?».
+                let _ = thread.join();
                 Err(anyhow!(
                     "MPRIS no respondió en 2 s al publicar {BUS_NAME}; ¿el bus de sesión está disponible?"
                 ))
@@ -213,10 +216,7 @@ impl MprisServer {
             .commands
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match receiver.try_recv() {
-            Ok(command) => Some(command),
-            Err(TryRecvError::Empty | TryRecvError::Disconnected) => None,
-        }
+        receiver.try_recv().ok()
     }
 }
 
@@ -591,34 +591,40 @@ impl PlayerInterface {
         1.0
     }
 
+    /// Sin pista no hay nada que controlar: devolver `true` siempre hacía que
+    /// los widgets de escritorio ofrecieran transporte que no hacía nada.
+    fn has_track(&self) -> bool {
+        !self.current().title.trim().is_empty()
+    }
+
     #[zbus(property)]
     fn can_go_next(&self) -> bool {
-        true
+        self.has_track()
     }
 
     #[zbus(property)]
     fn can_go_previous(&self) -> bool {
-        true
+        self.has_track()
     }
 
     #[zbus(property)]
     fn can_play(&self) -> bool {
-        true
+        self.has_track()
     }
 
     #[zbus(property)]
     fn can_pause(&self) -> bool {
-        true
+        self.has_track()
     }
 
     #[zbus(property)]
     fn can_seek(&self) -> bool {
-        true
+        self.has_track()
     }
 
     #[zbus(property)]
     fn can_control(&self) -> bool {
-        true
+        self.has_track()
     }
 
     fn next(&self) -> zbus::fdo::Result<()> {

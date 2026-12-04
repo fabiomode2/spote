@@ -45,6 +45,12 @@ impl Layout {
             full: area,
             ..Default::default()
         };
+        // Una terminal de 0 filas (algunos multiplexores durante un resize)
+        // hacía `area.height - 1` con underflow: panic en debug y `y=65535` en
+        // release.
+        if area.width == 0 || area.height == 0 {
+            return out;
+        }
         if area.width < 20 || area.height < 8 {
             out.top = Rect::new(area.x, area.y, area.width, 1);
             out.main = Rect::new(
@@ -55,7 +61,12 @@ impl Layout {
             );
             out.center = out.main;
             out.block = out.main;
-            out.hint = Rect::new(area.x, area.y + area.height - 1, area.width, 1);
+            out.hint = Rect::new(
+                area.x,
+                area.y + area.height.saturating_sub(1),
+                area.width,
+                1,
+            );
             return out;
         }
 
@@ -362,7 +373,7 @@ mod tests {
         let layout = Layout::compute(Rect::new(0, 0, 200, 60), &cfg(), true, Fullscreen::None, 6, false);
         if layout.art.width > 0 {
             let ratio = layout.art.width as f32 / layout.art.height as f32;
-            assert!(ratio >= 1.5 && ratio <= 2.5, "ratio {ratio}");
+            assert!((1.5..=2.5).contains(&ratio), "ratio {ratio}");
         }
     }
 

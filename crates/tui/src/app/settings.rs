@@ -138,7 +138,6 @@ impl App {
     }
 
     #[allow(dead_code)]
-
     pub fn setting_at(&self, index: usize) -> Option<SettingRow> {
         SettingRow::from_index(index)
     }
@@ -341,8 +340,7 @@ impl App {
             }
             _ => self.toggle_setting(row),
         }
-        self.cfg.save().ok();
-        self.needs_redraw = true;
+        self.save_config();
     }
 
 
@@ -405,8 +403,7 @@ impl App {
             _ => {}
         }
         if setting != SettingRow::Save {
-            self.cfg.save().ok();
-            self.needs_redraw = true;
+            self.save_config();
         }
     }
 
@@ -414,11 +411,9 @@ impl App {
     pub fn set_zen(&mut self, zen: bool) {
         self.zen = zen;
         self.cfg.ui.zen = zen;
-        self.needs_redraw = true;
     }
 
     pub fn request_redraw(&mut self) {
-        self.needs_redraw = true;
     }
 
     // ------------------------------------------------------------- Spotify

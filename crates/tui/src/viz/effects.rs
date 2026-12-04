@@ -197,7 +197,7 @@ impl Effect for Bars {
         if h <= 0 || layer.w == 0 {
             return;
         }
-        let count = (layer.w as usize).min(96).max(4);
+        let count = (layer.w as usize).clamp(4, 96);
         if self.peaks.len() < count {
             self.peaks.resize(count, 0.0);
         }
@@ -225,7 +225,8 @@ impl Effect for Bars {
                 mix_oklab(ctx.palette.ramp_at(hue), ctx.palette.accent, 0.15)
             })
             .collect();
-        for i in 0..count {
+        for (i, base) in bases.iter().enumerate().take(count) {
+            let _ = base;
             let t = i as f32 / count as f32;
             let band_index = (t.powf(1.35) * BANDS as f32).min(BANDS as f32 - 1.0);
             let value = (ctx.audio.band(band_index)
@@ -407,7 +408,7 @@ impl Effect for Circle {
         let cx = w as f32 / 2.0;
         let cy = h as f32 / 2.0;
         let base = (h as f32 * 0.42).min(w as f32 * 0.24);
-        let segments = (w.min(h * 4) as i32).max(48);
+        let segments = w.min(h * 4).max(48);
         let energy = ctx.audio.bass * 1.4 + ctx.audio.energy * 0.4;
         for layer_index in 0..3 {
             let spread = 1.0 - layer_index as f32 * 0.16;
@@ -936,7 +937,7 @@ impl Effect for Fractal {
         }
         // Se calcula a media resolución horizontal y se duplica: 4x más rápido
         // y en terminal no se nota (los caracteres ya son 1:2).
-        let low_w = (w as usize + 1) / 2;
+        let low_w = (w as usize).div_ceil(2);
         let low_h = h as usize;
         if self.width != w || self.height != h {
             self.width = w;
@@ -1250,19 +1251,12 @@ impl Effect for Tunnel {
 // 12. Espectro 3D
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
 pub struct Spectro3d {
     params: Params,
     history: Vec<Vec<f32>>,
 }
 
-impl Default for Spectro3d {
-    fn default() -> Self {
-        Self {
-            params: Params::default(),
-            history: Vec::new(),
-        }
-    }
-}
 
 impl Effect for Spectro3d {
     fn key(&self) -> &'static str {
@@ -1699,21 +1693,13 @@ fn update_peak(peak: &mut f32, hold: &mut f32, target: f32, dt: f32, speed: f32)
     }
 }
 
+#[derive(Default)]
 pub struct Lcd {
     params: Params,
     peaks: Vec<f32>,
     holds: Vec<f32>,
 }
 
-impl Default for Lcd {
-    fn default() -> Self {
-        Self {
-            params: Params::default(),
-            peaks: Vec::new(),
-            holds: Vec::new(),
-        }
-    }
-}
 
 impl Effect for Lcd {
     fn key(&self) -> &'static str {
@@ -1823,21 +1809,13 @@ const ISO_LABELS: [&str; 10] = [
     "31", "63", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
 ];
 
+#[derive(Default)]
 pub struct Led {
     params: Params,
     peaks: Vec<f32>,
     holds: Vec<f32>,
 }
 
-impl Default for Led {
-    fn default() -> Self {
-        Self {
-            params: Params::default(),
-            peaks: Vec::new(),
-            holds: Vec::new(),
-        }
-    }
-}
 
 /// Etiquetas ISO centradas bajo cada banda, solo si el ancho da para ello.
 fn draw_iso_labels(layer: &mut Layer, ctx: &VizCtx, w: i32, h: i32, count: usize, slot: i32) {
@@ -1885,7 +1863,7 @@ impl Effect for Led {
             self.holds.resize(count, 0.0);
         }
         let slot = (w / count as i32).max(1);
-        let seg_w = slot.min(3).max(1);
+        let seg_w = slot.clamp(1, 3);
         for i in 0..count {
             let t = i as f32 / (count - 1).max(1) as f32;
             let band = t * (BANDS - 1) as f32;
@@ -1937,6 +1915,7 @@ impl Effect for Led {
 // 16. Espectro Braille
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
 pub struct BarsBraille {
     params: Params,
     /// Primera fila de subpíxel encendida de cada subcolumna (2W), calculada
@@ -1946,15 +1925,6 @@ pub struct BarsBraille {
     row_colors: Vec<Rgb>,
 }
 
-impl Default for BarsBraille {
-    fn default() -> Self {
-        Self {
-            params: Params::default(),
-            tops: Vec::new(),
-            row_colors: Vec::new(),
-        }
-    }
-}
 
 impl Effect for BarsBraille {
     fn key(&self) -> &'static str {
@@ -2020,17 +1990,11 @@ impl Effect for BarsBraille {
 // 17. Escenario en perspectiva
 // ---------------------------------------------------------------------------
 
+#[derive(Default)]
 pub struct Floor {
     params: Params,
 }
 
-impl Default for Floor {
-    fn default() -> Self {
-        Self {
-            params: Params::default(),
-        }
-    }
-}
 
 /// Rango horizontal del cuadrilátero del escenario en una fila. El trapecio
 /// se estrecha hacia atrás; `None` fuera de la franja del suelo.

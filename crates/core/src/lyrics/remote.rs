@@ -1146,11 +1146,10 @@ fn acceptable_for(best: &Candidate, target: &MatchTarget) -> bool {
     // Una versión distinta con tiempos propios (directo, remix, cover) no vale
     // aunque el título se limpie igual: los timestamps son de otro audio.
     let offered = version_kind(&best.track_name, Some(&best.album_name));
-    if offered != target.version {
-        if offered.is_incompatible() || best.synced {
+    if offered != target.version
+        && (offered.is_incompatible() || best.synced) {
             return false;
         }
-    }
 
     let known = target.duration_ms > 0 && best.duration.is_finite() && best.duration > 0.0;
     // Un título genérico ("Regular", "Love", "Halo") con una versión de la que
@@ -1795,10 +1794,10 @@ async fn fetch_genius(
     let limit = if ambiguous { GENIUS_MAX_CANDIDATES } else { 1 };
 
     for song in candidates.iter().take(limit) {
-        let path = if song.path.starts_with("http://") || song.path.starts_with("https://") {
-            song.path.clone()
-        } else if song.path.starts_with('/') {
-            format!("{GENIUS_BASE}{}", song.path)
+        // Solo rutas relativas: un `path` absoluto venido en el JSON convertía
+        // al cliente en un GET a un host arbitrario con la UA de Genius.
+        let path = if let Some(rest) = song.path.strip_prefix('/') {
+            format!("{GENIUS_BASE}/{rest}")
         } else {
             format!("{GENIUS_BASE}/{}", song.path)
         };
@@ -1979,7 +1978,13 @@ fn extract_genius_lyrics(page: &str) -> String {
             let Some(open) = page[..at].rfind('<') else {
                 break;
             };
-            if !page[open..].to_ascii_lowercase().starts_with("<div") {
+            // `to_ascii_lowercase()` copiaba el resto de la página (hasta 2 MB)
+            // por cada marcador solo para mirar cuatro bytes.
+            let is_div = page
+                .as_bytes()
+                .get(open..open + 4)
+                .is_some_and(|bytes| bytes.eq_ignore_ascii_case(b"<div"));
+            if !is_div {
                 cursor = at + marker.len();
                 continue;
             }

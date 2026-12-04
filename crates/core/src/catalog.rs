@@ -126,15 +126,28 @@ fn is_spotify_id(value: &str) -> bool {
     (16..=32).contains(&value.len()) && value.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
+/// Cliente compartido (Arc + pool): crear uno por importación pagaba un
+/// handshake TLS y, en Android, el parseo de las raíces webpki.
+static HTTP: std::sync::OnceLock<std::result::Result<reqwest::blocking::Client, String>> =
+    std::sync::OnceLock::new();
+
+fn client() -> Result<reqwest::blocking::Client> {
+    match HTTP.get_or_init(|| {
+        crate::crypto::install();
+        reqwest::blocking::Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(Duration::from_secs(20))
+            .build()
+            .map_err(|err| err.to_string())
+    }) {
+        Ok(client) => Ok(client.clone()),
+        Err(err) => Err(anyhow!("no se pudo crear el cliente HTTP: {err}")),
+    }
+}
+
 /// Descarga y parsea una colección pública. Bloquea: llámalo desde un hilo.
 pub fn fetch(input: &str) -> Result<Catalog> {
-    crate::crypto::install();
-    let client = reqwest::blocking::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(20))
-        .build()
-        .context("no se pudo crear el cliente HTTP")?;
-    fetch_with(&client, input)
+    fetch_with(&client()?, input)
 }
 
 pub fn fetch_with(client: &reqwest::blocking::Client, input: &str) -> Result<Catalog> {

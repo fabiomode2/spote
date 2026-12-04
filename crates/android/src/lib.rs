@@ -6,6 +6,12 @@
 
 uniffi::setup_scaffolding!();
 
+/// Tope de una imagen que se lee del disco para extraer la paleta.
+const MAX_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+/// Tope de filas que la UI puede pedir de golpe (un `Int` negativo llega como
+/// `u32` enorme y pedía la tabla entera).
+const MAX_LIST_LIMIT: u32 = 5_000;
+
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -223,14 +229,16 @@ impl SpoteEngine {
 
     pub fn recent(&self, limit: u32) -> Result<Vec<TrackDto>, SpoteError> {
         let lib = self.lib()?;
-        let rows = lib.recent(limit as usize).map_err(SpoteError::library)?;
+        let rows = lib
+            .recent(limit.min(MAX_LIST_LIMIT) as usize)
+            .map_err(SpoteError::library)?;
         Ok(rows.iter().map(TrackDto::from).collect())
     }
 
     pub fn all_tracks(&self, limit: u32) -> Result<Vec<TrackDto>, SpoteError> {
         let lib = self.lib()?;
         let rows = lib
-            .all_tracks(limit as usize)
+            .all_tracks(limit.min(MAX_LIST_LIMIT) as usize)
             .map_err(SpoteError::library)?;
         Ok(rows.iter().map(TrackDto::from).collect())
     }
@@ -238,7 +246,7 @@ impl SpoteEngine {
     pub fn search(&self, query: String, limit: u32) -> Result<Vec<TrackDto>, SpoteError> {
         let lib = self.lib()?;
         let rows = lib
-            .search(&query, limit as usize)
+            .search(&query, limit.min(MAX_LIST_LIMIT) as usize)
             .map_err(SpoteError::library)?;
         Ok(rows.iter().map(TrackDto::from).collect())
     }
@@ -570,6 +578,7 @@ impl SpoteEngine {
     /// Indexa un fichero conservando la clave canónica del catálogo. Así una
     /// descarga mantiene la misma identidad que la pista remota y el álbum
     /// sigue marcándola como disponible.
+    #[allow(clippy::too_many_arguments)] // API FFI: campos del DTO
     pub fn import_local_with_key(
         &self,
         key: String,
@@ -611,6 +620,7 @@ impl SpoteEngine {
     /// Añade a la biblioteca una pista que se ha escuchado en streaming, sin
     /// audio local. Queda como fuente pendiente para poder resolverla al
     /// reproducir y para que aparezca en Álbumes/Artistas.
+    #[allow(clippy::too_many_arguments)] // API FFI: campos del DTO
     pub fn remember_track(
         &self,
         key: String,
@@ -691,6 +701,16 @@ impl SpoteEngine {
     /// Extrae la paleta de una portada local. La UI de Compose la usa para
     /// teñir el tema y el fondo, igual que la TUI.
     pub fn palette(&self, image_path: String) -> Result<PaletteDto, SpoteError> {
+        // Una ruta a un vídeo/zip de cientos de MB se leía entera en el heap y
+        // el OOM en Android no se puede recuperar.
+        let size = std::fs::metadata(&image_path)
+            .map(|meta| meta.len())
+            .map_err(SpoteError::io)?;
+        if size > MAX_IMAGE_BYTES {
+            return Err(SpoteError::Image {
+                detail: format!("imagen demasiado grande ({size} bytes)"),
+            });
+        }
         let bytes = std::fs::read(&image_path).map_err(SpoteError::io)?;
         let image = decode_image(&bytes).map_err(|err| SpoteError::Image {
             detail: err.to_string(),
@@ -715,9 +735,13 @@ impl SpoteEngine {
 
 impl SpoteEngine {
     fn lib(&self) -> Result<MutexGuard<'_, Library>, SpoteError> {
-        self.library.lock().map_err(|_| SpoteError::Library {
-            detail: "la librería quedó bloqueada".to_string(),
-        })
+        // Un panic mientras se sostenía el guard envenenaba el mutex y dejaba
+        // **todas** las llamadas de la sesión devolviendo error hasta reiniciar
+        // la app. El estado sigue siendo utilizable: se recupera.
+        Ok(self
+            .library
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()))
     }
 }
 

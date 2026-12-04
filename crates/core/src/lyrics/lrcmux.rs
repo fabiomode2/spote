@@ -292,24 +292,24 @@ pub(crate) fn parse_native(
 fn build_native_synced(rows: Vec<(Option<u64>, String)>, duration_ms: u64) -> LyricsDoc {
     let count = rows.len();
     let mut starts = Vec::with_capacity(count);
-    let mut last_start = 0u64;
+    // `None` mientras no haya ninguna línea: una primera marca a 0 ms es legal
+    // y no debe desplazarse 120 ms.
+    let mut last_start: Option<u64> = None;
     let mut next_guess = 0u64;
     for (start, _) in &rows {
-        let floor = if starts.is_empty() {
-            0
-        } else {
-            last_start.saturating_add(1)
-        };
+        let floor = last_start.map_or(0, |last| last.saturating_add(1));
         let value = match start {
             // Una marca duplicada o desordenada sí necesita separación para no
             // dejar una línea de duración cero. Una marca legítima a 50 ms de
             // la anterior se respeta (rap, ad-libs).
-            Some(ms) if *ms <= last_start => last_start.saturating_add(120),
+            Some(ms) if last_start.is_some_and(|last| *ms <= last) => {
+                last_start.map_or(0, |last| last.saturating_add(120))
+            }
             Some(ms) => (*ms).max(floor),
             None => next_guess.max(floor),
         };
         starts.push(value);
-        last_start = value;
+        last_start = Some(value);
         next_guess = value.saturating_add(PLAIN_LINE_MS);
     }
 

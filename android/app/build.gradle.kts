@@ -10,12 +10,21 @@ plugins {
 val spoteVersionName = providers.gradleProperty("spoteVersionName").orElse("0.1.0").get()
 val spoteVersionCode = providers.gradleProperty("spoteVersionCode").orElse("1").get().toInt()
 val spoteRepo = providers.gradleProperty("spoteRepo").orElse("fabiomode2/spote").get()
-val spoteMockData = providers.gradleProperty("spoteMockData").orElse("true").get().toBoolean()
+val spoteMockData = providers.gradleProperty("spoteMockData").orElse("false").get().toBoolean()
 
 val keystorePath = providers.gradleProperty("spoteKeystore").orNull
 val keystorePassword = providers.gradleProperty("spoteKeystorePassword").orNull
 val keystoreAlias = providers.gradleProperty("spoteKeyAlias").orNull
 val keystoreKeyPassword = providers.gradleProperty("spoteKeyPassword").orNull
+val keystoreParts = listOf(keystorePath, keystorePassword, keystoreAlias, keystoreKeyPassword)
+// Antes se creaba la firma solo con las cuatro props pero se asignaba con
+// `keystorePath != null`: con la ruta y sin contraseña el build moría con
+// "SigningConfig 'release' not found", y sin ninguna salía un release sin
+// firmar sin avisar.
+val hasKeystore = keystoreParts.all { it != null }
+require(keystoreParts.all { it == null } || hasKeystore) {
+    "Firma incompleta: define spoteKeystore, spoteKeystorePassword, spoteKeyAlias y spoteKeyPassword."
+}
 
 android {
     namespace = "dev.spote.app"
@@ -37,27 +46,26 @@ android {
     }
 
     signingConfigs {
-        if (
-            keystorePath != null &&
-            keystorePassword != null &&
-            keystoreAlias != null &&
-            keystoreKeyPassword != null
-        ) {
+        if (hasKeystore) {
             create("release") {
-                storeFile = file(keystorePath)
-                storePassword = keystorePassword
-                this.keyAlias = keystoreAlias
-                this.keyPassword = keystoreKeyPassword
+                // `requireNotNull` porque el smart-cast no aplica a estas vals.
+                storeFile = file(requireNotNull(keystorePath))
+                storePassword = requireNotNull(keystorePassword)
+                this.keyAlias = requireNotNull(keystoreAlias)
+                this.keyPassword = requireNotNull(keystoreKeyPassword)
             }
         }
     }
 
     buildTypes {
         release {
+            // R8 sigue apagado a propósito: hay que probar el APK en dispositivo
+            // antes de activarlo (las bindings de UniFFI/JNA se cargan por
+            // reflexión). Las reglas de `proguard-rules.pro` ya están listas.
             isMinifyEnabled = false
             isShrinkResources = false
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
-            if (keystorePath != null) signingConfig = signingConfigs.getByName("release")
+            if (hasKeystore) signingConfig = signingConfigs.getByName("release")
         }
         debug {
             applicationIdSuffix = ".debug"

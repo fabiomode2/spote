@@ -142,7 +142,7 @@ impl App {
                     self.toast(format!("no pude importar la lista: {message}"), ToastKind::Error);
                 }
                 JobEvent::HarvestProgress(progress) => {
-                    self.set_status(&format!(
+                    self.set_status(format!(
                         "extrayendo {:.0}s/{:.0}s · {:.0}% · {:.2}×",
                         progress.position_ms as f64 / 1000.0,
                         progress.total_ms as f64 / 1000.0,
@@ -173,16 +173,16 @@ impl App {
                             .ok();
                     }
                     self.toast(
-                        &format!("extraída «{title}» · {coverage:.1}% · {speed:.1}×"),
+                        format!("extraída «{title}» · {coverage:.1}% · {speed:.1}×"),
                         ToastKind::Ok,
                     );
-                    self.set_status(&format!(
+                    self.set_status(format!(
                         "guardada en {} ({pages} páginas, {seconds:.0}s)",
                         path.display()
                     ));
                 }
                 JobEvent::HarvestFailed(message) => {
-                    self.toast(&format!("no pude extraer: {message}"), ToastKind::Error);
+                    self.toast(format!("no pude extraer: {message}"), ToastKind::Error);
                 }
             }
         }
@@ -237,10 +237,10 @@ impl App {
 
         self.lib.clear_imported_albums().ok();
         self.toast(
-            &format!("«{}»: {total} pistas, {queued} en cola", catalog.name),
+            format!("«{}»: {total} pistas, {queued} en cola", catalog.name),
             ToastKind::Ok,
         );
-        self.set_status(&format!("importado desde Spotify: {}", catalog.name));
+        self.set_status(format!("importado desde Spotify: {}", catalog.name));
     }
 
     /// Arranca la extracción de lo que esté sonando en el cliente oficial.

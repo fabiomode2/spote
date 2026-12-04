@@ -29,7 +29,7 @@ impl SourceStatus {
         }
     }
 
-    pub fn from_str(text: &str) -> Self {
+    pub fn parse(text: &str) -> Self {
         match text {
             "downloading" => Self::Downloading,
             "ready" => Self::Ready,
@@ -212,13 +212,12 @@ impl Library {
         };
         lib.configure()?;
         lib.migrate()?;
-        // Limpiezas silenciosas de datos viejos. Si fallan, la biblioteca
-        // sigue funcionando igual. `merge_duplicates` NO se ejecuta aquí:
-        // dos versiones de estudio/directo con duración parecida podían
-        // fusionarse y perder fuente/letra/historial. Queda como operación
-        // explícita.
-        lib.clear_shared_art().ok();
-        lib.clear_imported_albums().ok();
+        // Limpiezas de datos viejos, una sola vez (marca en `setting`). Si
+        // fallan, la biblioteca sigue funcionando igual. `merge_duplicates` NO
+        // se ejecuta aquí: dos versiones de estudio/directo con duración
+        // parecida podían fusionarse y perder fuente/letra/historial. Queda
+        // como operación explícita.
+        lib.run_legacy_cleanups();
         Ok(lib)
     }
 
@@ -434,6 +433,16 @@ impl Library {
     /// No borra filas: si no hay red, la letra sigue visible mientras se
     /// intenta mejorar.
     fn migrate_lyrics_policy(&mut self) -> Result<()> {
+        let target = LYRICS_POLICY_VERSION.to_string();
+        let stored = self.setting("lyrics_policy_version");
+        // La marca ya existía pero nadie la leía: el UPDATE completo se repetía
+        // en cada arranque.
+        if matches!(
+            stored.as_deref().and_then(|value| value.parse::<i64>().ok()),
+            Some(version) if version >= LYRICS_POLICY_VERSION
+        ) {
+            return Ok(());
+        }
         let tx = self.conn.transaction()?;
         tx.execute(
             "UPDATE lyrics SET policy_version = ?1
@@ -444,7 +453,7 @@ impl Library {
         tx.execute(
             "INSERT INTO setting(key, value) VALUES('lyrics_policy_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![LYRICS_POLICY_VERSION.to_string()],
+            params![target],
         )?;
         tx.commit()?;
         Ok(())
@@ -665,7 +674,9 @@ impl Library {
                AND lower(t.artist) = ?2
                AND t.hidden = 0
                AND (?3 = 0 OR t.duration_ms = 0 OR abs(t.duration_ms - ?3) < ?4)
-             ORDER BY (s.status = 'ready') DESC, abs(t.duration_ms - ?3)
+             ORDER BY (s.status = 'ready') DESC,
+                      CASE WHEN ?3 = 0 THEN 0 ELSE abs(t.duration_ms - ?3) END,
+                      t.play_count DESC, t.id DESC
              LIMIT 1"
         ))?;
         let row = stmt
@@ -792,6 +803,23 @@ impl Library {
         }
         Ok(merged)
     }
+
+    /// Limpiezas heredadas que deben correr **una sola vez** y no en cada
+    /// apertura. Antes se ejecutaban siempre: `clear_shared_art` anulaba
+    /// carátulas legítimas compartidas entre un single y su álbum en cada
+    /// arranque (churn + peticiones de red de más) y `clear_imported_albums`
+    /// recorría todas las listas con un UPDATE por cada una.
+    fn run_legacy_cleanups(&mut self) {
+        if self.setting("cleanup_shared_art").is_none()
+            && self.clear_shared_art().is_ok() {
+                let _ = self.set_setting("cleanup_shared_art", "1");
+            }
+        if self.setting("cleanup_imported_albums").is_none()
+            && self.clear_imported_albums().is_ok() {
+                let _ = self.set_setting("cleanup_imported_albums", "1");
+            }
+    }
+
 
     /// Quita portadas compartidas por pistas de álbumes distintos. Es el
     /// rastro de las listas importadas, que antes copiaban la carátula de la
@@ -1275,14 +1303,19 @@ impl Library {
             })
             .optional()?;
         let Some(id) = id else { return Ok(()) };
-        self.conn.execute(
+        // Las dos escrituras van juntas: un cierre entre ellas dejaba el
+        // `play_event` sin `play_count` y las estadísticas divergían para
+        // siempre.
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "INSERT INTO play_event(track_id, ts, ms_played, completed) VALUES (?1, ?2, ?3, ?4)",
             params![id, now_ms(), ms_played as i64, completed as i64],
         )?;
-        self.conn.execute(
+        tx.execute(
             "UPDATE track SET play_count = play_count + 1, last_played = ?1 WHERE id = ?2",
             params![now_ms(), id],
         )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -1821,7 +1854,8 @@ impl Library {
         Ok(())
     }
 
-    /// Borra canciones sin fichero ni descarga en curso.
+    /// Borra las **fuentes** marcadas como `missing`; la pista sigue en la
+    /// biblioteca (con historial y letra) para poder re-descargarla.
     pub fn prune_missing(&mut self) -> Result<usize> {
         let removed = self
             .conn
@@ -1858,7 +1892,7 @@ fn row_to_track(row: &Row<'_>) -> rusqlite::Result<TrackRow> {
             source_hint: None,
         },
         path: path.map(PathBuf::from),
-        status: SourceStatus::from_str(status.as_deref().unwrap_or("pending")),
+        status: SourceStatus::parse(status.as_deref().unwrap_or("pending")),
         provider: row.get(10)?,
         favorite: row.get::<_, i64>(11)? != 0,
         play_count: row.get::<_, i64>(12)?.max(0) as u32,
@@ -2404,8 +2438,13 @@ mod tests {
             lib.save_lyrics(key, "[00:01.00]hola", true, source, false, false)
                 .unwrap();
         }
+        // Simula una base anterior a la migración: filas viejas **y** sin la
+        // marca que ahora evita repetirla en cada arranque.
         lib.conn
             .execute("UPDATE lyrics SET policy_version = 0", [])
+            .unwrap();
+        lib.conn
+            .execute("DELETE FROM setting WHERE key = 'lyrics_policy_version'", [])
             .unwrap();
         lib.migrate_lyrics_policy().unwrap();
         let version = |key: &str| lib.lyrics(key).unwrap().unwrap().policy_version;

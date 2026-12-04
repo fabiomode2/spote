@@ -391,6 +391,17 @@ impl Db {
         )?)
     }
 
+    /// Retención de chat y de eventos de escucha. Sin esto las dos tablas
+    /// crecían para siempre y `chat_history` ordenaba sobre una tabla cada vez
+    /// mayor.
+    pub fn purge_history(&self, keep_days: i64) -> Result<(usize, usize), AppError> {
+        let cutoff = now_ms() - keep_days * 24 * 60 * 60 * 1_000;
+        let conn = self.lock()?;
+        let chat = conn.execute("DELETE FROM chat WHERE ts < ?1", [cutoff])?;
+        let events = conn.execute("DELETE FROM play_event WHERE ts < ?1", [cutoff])?;
+        Ok((chat, events))
+    }
+
     pub fn user_by_id(&self, user_id: &str) -> Result<Option<User>, AppError> {
         let conn = self.lock()?;
         Ok(conn
@@ -847,16 +858,15 @@ impl Db {
         }
         let conn = self.lock()?;
         let revision = sync_revision(&conn, user_id)?;
-        if since > revision {
-            return Err(AppError::BadRequest(
-                "since is ahead of the server".to_string(),
-            ));
-        }
+        // Un cliente con la revisión por delante (servidor restaurado de un
+        // backup) recibía 400 para siempre y no tenía forma de resincronizar.
+        // Se le devuelve el snapshot completo, que es lo que necesita.
+        let since = Some(since).filter(|since| *since <= revision);
         Ok(SyncPullResponse {
             revision,
-            tracks: sync_tracks_for(&conn, user_id, Some(since))?,
-            playlists: sync_playlists_for(&conn, user_id, Some(since))?,
-            items: sync_items_for(&conn, user_id, Some(since))?,
+            tracks: sync_tracks_for(&conn, user_id, since)?,
+            playlists: sync_playlists_for(&conn, user_id, since)?,
+            items: sync_items_for(&conn, user_id, since)?,
         })
     }
 
@@ -970,9 +980,22 @@ fn parse_track(json: Option<String>) -> Option<TrackRef> {
 
 fn map_queue_item(row: &Row<'_>) -> rusqlite::Result<QueueItem> {
     let track_json: String = row.get(1)?;
+    let track = match serde_json::from_str(&track_json) {
+        Ok(track) => track,
+        // `unwrap_or_default()` fabricaba un `TrackRef` vacío que la UI pintaba
+        // como pista fantasma. Se salta la fila y se deja rastro.
+        Err(error) => {
+            tracing::warn!(%error, "queue track_json corrupto, se ignora la fila");
+            return Err(rusqlite::Error::FromSqlConversionFailure(
+                1,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            ));
+        }
+    };
     Ok(QueueItem {
         id: row.get(0)?,
-        track: serde_json::from_str(&track_json).unwrap_or_default(),
+        track,
         added_by: row.get(2)?,
         position: row.get(3)?,
         votes: row.get(4)?,

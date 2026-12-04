@@ -230,7 +230,10 @@ pub(super) fn draw_now(app: &mut App, buf: &mut Buffer, layout: &Layout, pal: &P
             break;
         }
         let value = app.audio.band(i as f32 / 10.0 * 48.0);
-        let glyph = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"][(value * 7.9) as usize];
+        // `bands` es un campo público: se acota aquí para que un valor > 1.0
+        // no reviente el render con un índice fuera de rango.
+        let level = (value.clamp(0.0, 1.0) * 7.9) as usize;
+        let glyph = ["▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"][level];
         put(
             buf,
             eq_x + i,
@@ -1355,43 +1358,6 @@ fn wrap_cells(
     rows
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn long_lines_wrap_in_two_rows() {
-        let rows = wrap_text(
-            "Te vo'a compra' una rosa, pero solo te la doy si viene' a verme",
-            24,
-        );
-        assert_eq!(rows.len(), 2);
-        assert!(rows[1].chars().count() <= 24);
-    }
-
-    #[test]
-    fn short_lines_stay_in_one_row() {
-        let rows = wrap_text("Na-na-na-na-ni", 40);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0], "Na-na-na-na-ni");
-    }
-
-    #[test]
-    fn more_than_two_rows_are_ellipsized() {
-        let rows = wrap_text("uno dos tres cuatro cinco seis siete ocho nueve diez", 8);
-        assert_eq!(rows.len(), 2);
-        assert!(rows[1].ends_with('…'));
-    }
-
-    #[test]
-    fn relative_top_counts_real_rows() {
-        let heights = [1u16, 2, 1];
-        assert_eq!(relative_lyric_top(1, 1.0, &heights), 0.0);
-        assert_eq!(relative_lyric_top(2, 1.0, &heights), 2.0);
-        assert_eq!(relative_lyric_top(0, 1.0, &heights), -1.0);
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Letra escenario: texto grande relleno con el mosaico
 // ---------------------------------------------------------------------------
@@ -1543,5 +1509,42 @@ fn draw_scenario(app: &App, buf: &mut Buffer, rect: Rect, pal: &Palette, alpha: 
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_lines_wrap_in_two_rows() {
+        let rows = wrap_text(
+            "Te vo'a compra' una rosa, pero solo te la doy si viene' a verme",
+            24,
+        );
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].chars().count() <= 24);
+    }
+
+    #[test]
+    fn short_lines_stay_in_one_row() {
+        let rows = wrap_text("Na-na-na-na-ni", 40);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0], "Na-na-na-na-ni");
+    }
+
+    #[test]
+    fn more_than_two_rows_are_ellipsized() {
+        let rows = wrap_text("uno dos tres cuatro cinco seis siete ocho nueve diez", 8);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].ends_with('…'));
+    }
+
+    #[test]
+    fn relative_top_counts_real_rows() {
+        let heights = [1u16, 2, 1];
+        assert_eq!(relative_lyric_top(1, 1.0, &heights), 0.0);
+        assert_eq!(relative_lyric_top(2, 1.0, &heights), 2.0);
+        assert_eq!(relative_lyric_top(0, 1.0, &heights), -1.0);
     }
 }

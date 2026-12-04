@@ -40,6 +40,7 @@ impl Default for AppCfg {
 /// Opciones de red para yt-dlp (streaming y descargas).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct StreamCfg {
     /// Navegador del que yt-dlp toma las cookies (`firefox`, `chrome`,
     /// `brave`, `chromium`, `edge`…). Vacío: sin cookies.
@@ -49,14 +50,6 @@ pub struct StreamCfg {
     pub cookies_file: String,
 }
 
-impl Default for StreamCfg {
-    fn default() -> Self {
-        Self {
-            cookies_from_browser: String::new(),
-            cookies_file: String::new(),
-        }
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -120,6 +113,7 @@ impl Default for DiscordCfg {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+#[derive(Default)]
 pub struct ServerCfg {
     pub url: String,
     pub token: String,
@@ -129,17 +123,6 @@ pub struct ServerCfg {
     pub client_key: String,
 }
 
-impl Default for ServerCfg {
-    fn default() -> Self {
-        Self {
-            url: String::new(),
-            token: String::new(),
-            name: String::new(),
-            invite: String::new(),
-            client_key: String::new(),
-        }
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -559,7 +542,15 @@ impl Config {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let text = toml::to_string_pretty(self).unwrap_or_default();
+        // Nunca se escribe un TOML vacío: `unwrap_or_default()` sustituía la
+        // config buena (token, invite, clave) por un fichero de 0 bytes.
+        let text = toml::to_string_pretty(self)
+            .map_err(|err| std::io::Error::other(format!("config no serializable: {err}")))?;
+        if text.trim().is_empty() {
+            return Err(std::io::Error::other(
+                "la config serializada quedó vacía; no se escribe",
+            ));
+        }
         // Escritura atómica: un corte a mitad no deja la config truncada.
         let tmp = path.with_extension("toml.tmp");
         std::fs::write(&tmp, text)?;

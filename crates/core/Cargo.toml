@@ -22,13 +22,13 @@ reqwest = { workspace = true }
 rusqlite = { workspace = true }
 image = { workspace = true }
 rustfft = { workspace = true }
-uuid = { workspace = true }
 dirs = { workspace = true }
 toml = { workspace = true }
-rand = { workspace = true }
 zbus = { workspace = true, optional = true }
+# Matar el grupo de procesos de yt-dlp (sus nietos ffmpeg incluidos).
+libc = "0.2"
+
 sha1 = "0.10"
-percent-encoding = "2"
 # En Android aws-lc-rs puede petar con páginas de 16 KB; ring es el proveedor
 # criptográfico que usamos en todas las plataformas para el catálogo.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

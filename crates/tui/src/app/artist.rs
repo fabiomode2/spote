@@ -63,10 +63,10 @@ impl App {
                     }
                     None => None,
                 },
-                Tab::Library => self.selected_row().map(|row| crate::app::credits::row_primary_artist(&row)),
+                Tab::Library => self.selected_row().map(crate::app::credits::row_primary_artist),
                 Tab::Albums => self
                     .selected_row()
-                    .map(|row| crate::app::credits::row_primary_artist(&row))
+                    .map(crate::app::credits::row_primary_artist)
                     .or_else(|| {
                         self.album_open
                             .as_ref()
@@ -167,7 +167,6 @@ impl App {
         let next = (self.artist_album_scroll as i32 + delta).clamp(0, max as i32) as usize;
         if next != self.artist_album_scroll {
             self.artist_album_scroll = next;
-            self.needs_redraw = true;
         }
     }
 
@@ -184,7 +183,6 @@ impl App {
         self.album_page = None;
         self.album_page_loading = false;
         self.album_page_status.clear();
-        self.needs_redraw = true;
     }
 
     pub(super) fn play_artist_selected(&mut self) {

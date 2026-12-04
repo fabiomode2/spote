@@ -7,8 +7,10 @@ use std::collections::{HashSet, VecDeque};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
@@ -18,6 +20,15 @@ use spote_protocol::TrackRef;
 use crate::library::{Library, SourceStatus};
 use crate::stream::ytdlp_bin;
 use crate::util;
+
+/// Tope de `yt-dlp -U`: descarga el propio binario, no audio.
+const YTDLP_UPDATE_TIMEOUT: Duration = Duration::from_secs(180);
+/// Búsqueda de catálogo: 12 resultados planos, sin descargar nada.
+const YTDLP_SEARCH_TIMEOUT: Duration = Duration::from_secs(45);
+/// Descarga de audio + postproceso. Generoso a propósito (una pista larga en
+/// una conexión lenta cabe de sobra), pero finito: el worker es único y un
+/// yt-dlp colgado dejaba sin descargas al resto de la sesión.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, Clone)]
 pub struct SearchItem {
@@ -452,8 +463,8 @@ fn worker(
                 }
             }
             Job::Update => {
-                let output = Command::new(ytdlp_bin()).arg("-U").output();
-                let message = match output {
+                let args = vec!["-U".to_string()];
+                let message = match crate::stream::run_ytdlp(&args, YTDLP_UPDATE_TIMEOUT, None) {
                     Ok(output) => {
                         let text = String::from_utf8_lossy(&output.stdout).to_string()
                             + &String::from_utf8_lossy(&output.stderr);
@@ -496,23 +507,24 @@ struct SearchEntry {
 }
 
 fn search(query: &str) -> Result<Vec<SearchItem>> {
-    let output = Command::new(ytdlp_bin())
-        .args([
-            "--flat-playlist",
-            "--dump-single-json",
-            "--no-warnings",
-            "--no-playlist",
-            "--socket-timeout",
-            "15",
-            "--extractor-args",
-            "youtube:player_client=default,web_safari",
-            "--",
-            &format!("ytsearch12:{query}"),
-        ])
-        .stdin(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-        .context("no se pudo ejecutar yt-dlp")?;
+    let args: Vec<String> = [
+        "--flat-playlist",
+        "--dump-single-json",
+        "--no-warnings",
+        "--no-playlist",
+        "--socket-timeout",
+        "15",
+        "--extractor-args",
+        "youtube:player_client=default,web_safari",
+        "--",
+        &format!("ytsearch12:{query}"),
+    ]
+    .iter()
+    .map(|arg| arg.to_string())
+    .collect();
+    // Sin timeout, un yt-dlp colgado dejaba el worker muerto para toda la
+    // sesión: la cola de descargas no vuelve a mirarse hasta que retorna.
+    let output = crate::stream::run_ytdlp(&args, YTDLP_SEARCH_TIMEOUT, None)?;
 
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
@@ -523,7 +535,11 @@ fn search(query: &str) -> Result<Vec<SearchItem>> {
     let mut items: Vec<SearchItem> = json
         .entries
         .into_iter()
-        .filter(|entry| !entry.id.is_empty() && entry.duration.unwrap_or(0.0) > 30.0)
+        .filter(|entry| {
+            // Sin duración no se puede juzgar: descartarla escondía resultados
+            // válidos (yt-dlp devuelve `null` en bastantes listas planas).
+            !entry.id.is_empty() && entry.duration.is_none_or(|secs| secs >= 15.0)
+        })
         .map(|entry| {
             let channel = entry
                 .channel
@@ -734,9 +750,33 @@ fn download(
         .stderr(Stdio::piped());
 
     let mut child: Child = command.spawn().context("no se pudo ejecutar yt-dlp")?;
+    let child_id = child.id();
     if let Ok(mut list) = children.lock() {
-        list.push(child.id());
+        list.push(child_id);
     }
+    // Vigilante: si la descarga se cuelga (TCP medio abierto, extractor
+    // esperando un nonce), se mata al proceso para que el bucle de lectura
+    // reciba EOF y el worker pueda atender la siguiente pista.
+    let watchdog_done = Arc::new(AtomicBool::new(false));
+    let watchdog = {
+        let done = Arc::clone(&watchdog_done);
+        std::thread::Builder::new()
+            .name("spote-ytdlp-watchdog".into())
+            .spawn(move || {
+                let deadline = Instant::now() + DOWNLOAD_TIMEOUT;
+                while Instant::now() < deadline {
+                    if done.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                let _ = Command::new("kill")
+                    .arg("-TERM")
+                    .arg(child_id.to_string())
+                    .status();
+            })
+            .ok()
+    };
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
@@ -796,10 +836,16 @@ fn download(
         }
     }
 
-    let status = child.wait()?;
+    let waited = child.wait();
+    // El vigilante se apaga antes de salir, y el pid se retira de la lista
+    // pase lo que pase: si `wait` fallaba, el pid quedaba ahí y un `kill_all()`
+    // posterior podía matar otro proceso que hubiera reciclado ese número.
+    watchdog_done.store(true, Ordering::Relaxed);
+    drop(watchdog);
     if let Ok(mut list) = children.lock() {
-        list.retain(|pid| *pid != child.id());
+        list.retain(|pid| *pid != child_id);
     }
+    let status = waited?;
     if let Some(handle) = err_handle {
         let _ = handle.join();
     }
@@ -892,8 +938,8 @@ pub fn ingest_dir(lib: &mut Library, dir: &Path, copy_to: &Path) -> Result<Inges
             util::slug(&track.key, 90),
             file.extension().and_then(|e| e.to_str()).unwrap_or("opus")
         ));
-        if !destination.exists() {
-            if std::fs::copy(&file, &destination).is_err() {
+        if !destination.exists()
+            && std::fs::copy(&file, &destination).is_err() {
                 // Si no se puede copiar (otro filesystem lleno), se indexa in situ.
                 lib.set_source(
                     id,
@@ -906,7 +952,6 @@ pub fn ingest_dir(lib: &mut Library, dir: &Path, copy_to: &Path) -> Result<Inges
                 report.imported += 1;
                 continue;
             }
-        }
         lib.set_source(
             id,
             "local",

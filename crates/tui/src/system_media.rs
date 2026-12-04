@@ -114,10 +114,7 @@ fn run(
                 }
             }
         }
-        let state = match watcher.poll() {
-            Some(state) => state,
-            None => SystemMediaState::default(),
-        };
+        let state = watcher.poll().unwrap_or_default();
         let empty = state.track.is_none();
         if empty {
             empty_polls = empty_polls.saturating_add(1);

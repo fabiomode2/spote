@@ -35,6 +35,9 @@ impl RepeatMode {
 }
 
 /// Qué debe hacer el reproductor al terminar la pista actual.
+/// Entradas de historial que se conservan para `prev`.
+const MAX_HISTORY: usize = 256;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Advance {
     /// Pasar al índice indicado.
@@ -133,6 +136,15 @@ impl ShuffleState {
         current
     }
 
+    /// Historial acotado: `prev` en profundidad no aporta y en una sesión larga
+    /// con `repeat=all` crecía sin techo.
+    fn push_history(&mut self, index: usize) {
+        self.history.push(index);
+        if self.history.len() > MAX_HISTORY {
+            self.history.remove(0);
+        }
+    }
+
     /// Avanza a la siguiente pista de la baraja.
     ///
     /// `RepeatMode::One` se trata como `Off`: repetir la pista actual es una
@@ -152,7 +164,7 @@ impl ShuffleState {
         };
 
         if self.pos + 1 < self.order.len() {
-            self.history.push(current);
+            self.push_history(current);
             self.pos += 1;
             return Advance::To(self.order[self.pos]);
         }
@@ -162,7 +174,7 @@ impl ShuffleState {
         }
 
         // Fin de ciclo: nueva baraja con la pista que acaba de sonar al frente.
-        self.history.push(current);
+        self.push_history(current);
         self.order = build_order(len, current);
         if len == 1 {
             self.pos = 0;

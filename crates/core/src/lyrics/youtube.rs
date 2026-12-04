@@ -96,11 +96,16 @@ fn hint_video_id(track: &TrackRef) -> Option<&str> {
         return None;
     }
     let id = hint.id.trim();
-    let valid = (6..=20).contains(&id.len())
+    valid_video_id(id).then_some(id)
+}
+
+/// Id de YouTube con la forma esperada. Se valida antes de interpolarlo en la
+/// URL: un `id` con `&` o `?` añadía parámetros a la petición.
+fn valid_video_id(id: &str) -> bool {
+    (6..=20).contains(&id.len())
         && id
             .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_');
-    valid.then_some(id)
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
 }
 
 async fn candidates(ytdlp: &PathBuf, track: &TrackRef, deadline: Instant) -> Vec<Candidate> {
@@ -191,6 +196,9 @@ async fn candidates(ytdlp: &PathBuf, track: &TrackRef, deadline: Instant) -> Vec
             if duration_score <= 0.0 {
                 continue;
             }
+            if !valid_video_id(id) {
+                continue;
+            }
             out.push((score, Candidate { id: id.to_string() }));
         }
     }
@@ -242,12 +250,19 @@ async fn subtitles(ytdlp: &PathBuf, video_id: &str, deadline: Instant) -> Option
     )
     .await;
 
-    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir)
-        .ok()?
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "vtt"))
-        .collect();
+    let mut files: Vec<PathBuf> = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "vtt"))
+            .collect(),
+        Err(_) => {
+            // Sin este borrado, un fallo de `read_dir` dejaba el VTT en /tmp
+            // (el `?` salía antes de `remove_dir_all`).
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+    };
     files.sort();
     let texts: Vec<String> = files
         .iter()

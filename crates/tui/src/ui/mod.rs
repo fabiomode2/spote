@@ -55,7 +55,6 @@ pub fn draw(app: &mut App, buf: &mut Buffer, area: Rect) {
     app.hi_thumbs.clear();
     if app.overlay != app.overlay_seen {
         app.overlay_seen = app.overlay.clone();
-        app.needs_redraw = true;
     }
     // El fondo limpia y rellena todo el buffer de una pasada: `reset` + fondo
     // era recorrer la pantalla dos veces cada frame.
@@ -774,6 +773,7 @@ fn ambient_tint(app: &App, buf: &mut Buffer, rect: Rect, strength: f32) {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // primitiva de dibujo
 fn panel(
     app: Option<&App>,
     buf: &mut Buffer,

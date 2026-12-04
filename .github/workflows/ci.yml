@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust (clippy + tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Dependencias del sistema
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libasound2-dev libxkbcommon-dev libwayland-dev \
+            libx11-dev libxcb1-dev libxrandr-dev libxi-dev libxcursor-dev \
+            libgl1-mesa-dev libdbus-1-dev
+
+      # Toolchain fijada a propósito: clippy estrena lints con cada release y
+      # con `-D warnings` un cambio de estable rompe `main` sin tocar código.
+      # Al subirla, ejecuta antes `cargo clippy --workspace --all-targets`.
+      - uses: dtolnay/rust-toolchain@1.92.0
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # `spote-mini` (eframe/egui) necesita libs gráficas y por eso no está en
+      # `default-members`; se compila aparte para no bloquear el resto.
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace --all-targets

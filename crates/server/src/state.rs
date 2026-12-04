@@ -8,7 +8,7 @@ use std::{
 };
 
 use spote_protocol::{Presence, ServerMsg, TrackRef, User};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::Sender;
 
 use crate::{config::Config, db::Db, error::AppError, service::now_ms};
 
@@ -54,6 +54,22 @@ impl AppState {
             }
         });
 
+        // Retención de chat y de eventos de escucha (30 días).
+        let state = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
+            loop {
+                ticker.tick().await;
+                match state.db.purge_history(HISTORY_KEEP_DAYS) {
+                    Ok((chat, events)) if chat + events > 0 => {
+                        tracing::info!(chat, events, "historial antiguo purgado");
+                    }
+                    Ok(_) => {}
+                    Err(error) => tracing::warn!(%error, "no se pudo purgar el historial"),
+                }
+            }
+        });
+
         // Limpieza de sesiones caducadas. No toca nada más.
         let state = self.clone();
         tokio::spawn(async move {
@@ -72,9 +88,12 @@ impl AppState {
     }
 }
 
+/// Días de chat y de eventos de escucha que se conservan.
+const HISTORY_KEEP_DAYS: i64 = 30;
+
 struct Conn {
     user_id: String,
-    tx: UnboundedSender<ServerMsg>,
+    tx: Sender<ServerMsg>,
     /// Salas a las que está suscrita esta conexión.
     rooms: HashSet<String>,
     /// Sala "activa" para los mensajes que no llevan `room` (control, cola...).
@@ -149,7 +168,7 @@ impl Hub {
         &self,
         conn_id: &str,
         user: &User,
-        tx: UnboundedSender<ServerMsg>,
+        tx: Sender<ServerMsg>,
         now_playing: Option<TrackRef>,
     ) -> bool {
         let mut inner = self.write();
@@ -201,7 +220,7 @@ impl Hub {
                 if conn.active_room.as_deref() == Some(room_id) {
                     conn.active_room = None;
                 }
-                let _ = conn.tx.send(ServerMsg::Error {
+                let _ = conn.tx.try_send(ServerMsg::Error {
                     message: "removed from room".to_string(),
                 });
             }
@@ -251,7 +270,7 @@ impl Hub {
         let inner = self.read();
         for conn in inner.conns.values() {
             if conn.rooms.contains(room_id) {
-                let _ = conn.tx.send(msg.clone());
+                let _ = conn.tx.try_send(msg.clone());
             }
         }
     }
@@ -274,7 +293,7 @@ impl Hub {
         presences.sort_by(|a, b| a.user.name.cmp(&b.user.name));
         let msg = ServerMsg::Presence { presences };
         for conn in inner.conns.values() {
-            let _ = conn.tx.send(msg.clone());
+            let _ = conn.tx.try_send(msg.clone());
         }
     }
 

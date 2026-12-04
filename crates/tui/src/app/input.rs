@@ -5,7 +5,6 @@ impl App {
     /// Entrar en una pestaña con Tab es equivalente a pulsarla en la barra:
     /// la biblioteca siempre arranca en «todo», no en el filtro que quedó.
     fn enter_tab(&mut self) {
-        self.needs_redraw = true;
         if self.tab == Tab::Library {
             self.lib_filter = LibFilter::All;
             self.selected = 0;
@@ -86,7 +85,6 @@ impl App {
                 }
                 _ => {}
             }
-            self.needs_redraw = true;
             return;
         }
         // Buscador de discos guardados.
@@ -147,7 +145,6 @@ impl App {
                 }
                 _ => {}
             }
-            self.needs_redraw = true;
             return;
         }
         // Buscador inline de ajustes: mismo patrón que discos/biblioteca.
@@ -195,7 +192,6 @@ impl App {
                 }
                 _ => {}
             }
-            self.needs_redraw = true;
             return;
         }
         // En la vista de búsqueda se escribe directamente: no hace falta "/".
@@ -375,7 +371,6 @@ impl App {
                 } else {
                     self.goto_section(Tab::Search);
                 }
-                self.needs_redraw = true;
             }
             KeyCode::Char('?') => self.overlay = Overlay::Help,
             KeyCode::Char('P') => {
@@ -534,9 +529,6 @@ impl App {
             KeyCode::Home if self.tab == Tab::Now && self.center_focus == CenterFocus::Lyrics => {
                 self.follow_current_lyric()
             }
-            KeyCode::Home if self.tab == Tab::Now => self.trim_start_here(),
-            KeyCode::End if self.tab == Tab::Now => self.trim_end_here(),
-            KeyCode::Backspace => self.clear_trim(),
             KeyCode::Enter => {
                 if self.tab == Tab::Settings {
                     self.toggle_setting(self.settings_selected);
@@ -578,7 +570,6 @@ impl App {
                 } else {
                     Fullscreen::Art
                 };
-                self.needs_redraw = true;
             }
             KeyCode::Char('v') if !upper => {
                 if self.show_viz {
@@ -598,7 +589,6 @@ impl App {
                     self.show_viz = true;
                     self.viz.paused = false;
                 }
-                self.needs_redraw = true;
             }
             KeyCode::Char('u') if !upper => self.toggle_loop(),
             KeyCode::Char('i') => self.set_zen(!self.zen),
@@ -646,7 +636,7 @@ impl App {
             KeyCode::Char('r') => {
                 self.art_rotate = !self.art_rotate;
                 self.cfg.ui.art_rotate = self.art_rotate;
-                self.cfg.save().ok();
+                self.save_config();
                 self.toast(
                     if self.art_rotate {
                         "rotación de arte activada"

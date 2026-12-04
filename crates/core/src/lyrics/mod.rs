@@ -188,13 +188,11 @@ impl LyricsDoc {
         if self.lines.is_empty() {
             return None;
         }
-        let mut index = match self
-            .lines
-            .binary_search_by(|line| line.start_ms.cmp(&target))
-        {
-            Ok(index) => index,
-            Err(0) => return None,
-            Err(next) => next - 1,
+        // `partition_point` es determinista con inicios repetidos; el
+        // `binary_search_by` devolvía cualquiera de los duplicados.
+        let mut index = match self.lines.partition_point(|line| line.start_ms <= target) {
+            0 => return None,
+            next => next - 1,
         };
         // Si la marca actual es un adlib entre paréntesis, la línea activa
         // sigue siendo la última letra principal. Así no se queda "atascada"
@@ -463,7 +461,15 @@ impl LyricsService {
             .user_agent(concat!("spote/", env!("CARGO_PKG_VERSION")))
             .timeout(std::time::Duration::from_secs(8))
             .build()
-            .unwrap_or_default();
+            .unwrap_or_else(|err| {
+                // `Client::default()` no tiene timeout: si el builder falla, se
+                // avisa y se mantiene un tope explícito.
+                tracing::warn!(%err, "cliente HTTP de letras sin configuración");
+                reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(8))
+                    .build()
+                    .unwrap_or_default()
+            });
         Self {
             client,
             asr: None,
@@ -770,8 +776,18 @@ pub fn parse_lrc(text: &str) -> LyricsDoc {
             }
             continue;
         }
-        for stamp in stamps {
-            timed.push(build_line(stamp, &body, &words));
+        stamps.sort_unstable();
+        stamps.dedup();
+        for (index, stamp) in stamps.into_iter().enumerate() {
+            // Con varias marcas para el mismo texto (LRC bilingüe o con
+            // repeticiones), los tags de palabra son de la primera: en las
+            // copias se reinterpretaban como relativos y las palabras salían
+            // en el futuro, fuera de su línea.
+            if index == 0 {
+                timed.push(build_line(stamp, &body, &words));
+            } else {
+                timed.push(build_line(stamp, &body, &[]));
+            }
         }
     }
 
@@ -827,14 +843,16 @@ pub fn parse_lrc(text: &str) -> LyricsDoc {
             ((i + 1)..timed.len())
                 .find(|&j| !is_background_line(&timed[j].text))
                 .map(|j| timed[j].start_ms)
-                .filter(|end| *end > timed[i].start_ms)
-                .or(closing.filter(|end| *end > timed[i].start_ms))
+                .or(closing)
         })
         .collect();
 
     let mut out: Vec<LyricLine> = Vec::with_capacity(timed.len() + 4);
     for (index, mut line) in timed.into_iter().enumerate() {
-        let boundary = boundaries[index];
+        // Un `end` igual al inicio solo pasa con dos líneas al mismo tiempo
+        // (original + traducción): se trata como sin frontera y la línea usa su
+        // duración estimada en vez de quedarse a cero.
+        let boundary = boundaries[index].filter(|end| *end > line.start_ms);
         let estimate = line_estimate_ms(&line);
         let Some(end) = boundary else {
             line.end_ms = line.start_ms + estimate;
@@ -1069,6 +1087,17 @@ const SECTION_WORDS: &[&str] = &[
     "solo",
     "vocal",
     "vocals",
+    // Etiquetas en español: en el camino sin marcas, un corchete no reconocido
+    // se queda como verso y se canta un "[Coro]" de cuatro segundos.
+    "coro",
+    "estribillo",
+    "precoro",
+    "pre-estribillo",
+    "preestribillo",
+    "puente",
+    "introduccion",
+    "introducción",
+    "final",
 ];
 
 fn is_section_label(tag: &str) -> bool {
@@ -1210,12 +1239,10 @@ pub(crate) fn mark_optional_words(line: &mut LyricLine) {
                 }
                 depth += 1;
             }
-            ')' | ']' => {
-                if depth > 0 {
-                    depth -= 1;
-                    if depth == 0 {
-                        optional_ranges.push((start, index + ch.len_utf8()));
-                    }
+            ')' | ']' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    optional_ranges.push((start, index + ch.len_utf8()));
                 }
             }
             _ => {}

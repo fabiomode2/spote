@@ -126,7 +126,7 @@ pub(super) fn draw_settings(app: &mut App, buf: &mut Buffer, layout: &Layout, pa
 
     // Altura de cada elemento: las secciones llevan aire arriba; las filas
     // ocupan una línea y dejan una de separación.
-    let height = |item: &Item| matches!(item, Item::Section(_)) as u16 * 1 + 2;
+    let height = |item: &Item| (matches!(item, Item::Section(_)) as u16) + 2;
     let selected_item = items
         .iter()
         .position(|item| matches!(item, Item::Row(index, _, _, _) if *index == app.settings_selected))
@@ -191,7 +191,7 @@ pub(super) fn draw_settings(app: &mut App, buf: &mut Buffer, layout: &Layout, pa
                 if selected {
                     fill(buf, row, mix(pal.surface, pal.primary, 0.26));
                     put(buf, row.x, row.y, "▍", color(pal.primary), None);
-                } else if rows_drawn % 2 == 0 {
+                } else if rows_drawn.is_multiple_of(2) {
                     fill_soft(buf, row, mix(pal.bg_deep, pal.surface, 0.18), 0.5, pal.bg_deep);
                 }
                 let is_toggle = setting.toggle();

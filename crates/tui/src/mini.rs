@@ -126,20 +126,17 @@ fn serve(
         match listener.accept() {
             Ok((stream, _)) => {
                 let _ = stream.set_nonblocking(false);
-                match stream.try_clone() {
-                    Ok(writer) => {
-                        // O_NONBLOCK se comparte entre clones: se usan
-                        // timeouts de lectura/escritura, no modo no bloqueante.
-                        let _ = writer.set_write_timeout(Some(Duration::from_millis(5)));
-                        if let Ok(mut list) = clients.lock() {
-                            list.push(writer);
-                        }
-                        let reader_commands = commands.clone();
-                        let _ = thread::Builder::new()
-                            .name("spote-mini-client".to_string())
-                            .spawn(move || read_client(stream, reader_commands));
+                if let Ok(writer) = stream.try_clone() {
+                    // O_NONBLOCK se comparte entre clones: se usan
+                    // timeouts de lectura/escritura, no modo no bloqueante.
+                    let _ = writer.set_write_timeout(Some(Duration::from_millis(5)));
+                    if let Ok(mut list) = clients.lock() {
+                        list.push(writer);
                     }
-                    Err(_) => {}
+                    let reader_commands = commands.clone();
+                    let _ = thread::Builder::new()
+                        .name("spote-mini-client".to_string())
+                        .spawn(move || read_client(stream, reader_commands));
                 }
             }
             Err(err) if err.kind() == ErrorKind::WouldBlock => {

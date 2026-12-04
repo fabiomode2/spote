@@ -183,7 +183,19 @@ fn token_slot() -> &'static Mutex<Option<(String, Instant)>> {
     TOKEN.get_or_init(|| Mutex::new(None))
 }
 
+/// Un solo cliente para todo el módulo: `reqwest::blocking::Client` es un Arc
+/// con pool de conexiones, así que crearlo por petición pagaba un handshake TLS
+/// (y, en Android, el parseo de todas las raíces webpki) cada vez.
+static HTTP: OnceLock<std::result::Result<reqwest::blocking::Client, String>> = OnceLock::new();
+
 fn client() -> Result<reqwest::blocking::Client> {
+    match HTTP.get_or_init(|| build_client().map_err(|err| err.to_string())) {
+        Ok(client) => Ok(client.clone()),
+        Err(err) => Err(anyhow!("{err}")),
+    }
+}
+
+fn build_client() -> Result<reqwest::blocking::Client> {
     crate::crypto::install();
 
     let builder = reqwest::blocking::Client::builder()
@@ -257,9 +269,19 @@ pub fn search(query: &str, limit: usize) -> Result<Vec<SpotifyTrack>> {
     }
 }
 
-/// Token de aplicación (client credentials). Solo si hay credenciales en el
-/// entorno: es la vía fiable cuando el token anónimo está bloqueado.
+/// Token de aplicación (client credentials), cacheado hasta poco antes de
+/// caducar. Pedirlo de nuevo en cada iteración de `with_spotify` era la vía
+/// rápida al 429 de `accounts.spotify.com`.
 fn client_credentials_token(client: &reqwest::blocking::Client) -> Result<String> {
+    let slot = app_token_slot();
+    {
+        let guard = slot.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some((token, expires_at)) = guard.as_ref() {
+            if Instant::now() < *expires_at {
+                return Ok(token.clone());
+            }
+        }
+    }
     let id = std::env::var("SPOTIFY_CLIENT_ID").map_err(|_| anyhow!("sin client id"))?;
     let secret = std::env::var("SPOTIFY_CLIENT_SECRET").map_err(|_| anyhow!("sin client secret"))?;
     let response = client
@@ -273,10 +295,26 @@ fn client_credentials_token(client: &reqwest::blocking::Client) -> Result<String
         return Err(anyhow!("spotify auth: http {}", response.status()));
     }
     let body: Value = response.json().context("json del token")?;
-    body.get("access_token")
+    let token = body
+        .get("access_token")
         .and_then(Value::as_str)
         .map(str::to_string)
-        .ok_or_else(|| anyhow!("token vacío"))
+        .ok_or_else(|| anyhow!("token vacío"))?;
+    let ttl = body
+        .get("expires_in")
+        .and_then(Value::as_u64)
+        .unwrap_or(3_600);
+    // Cinco minutos de margen para no usar un token que caduca a mitad.
+    let ttl = Duration::from_secs(ttl.saturating_sub(300).max(60));
+    let mut guard = slot.lock().unwrap_or_else(|err| err.into_inner());
+    *guard = Some((token.clone(), Instant::now() + ttl));
+    Ok(token)
+}
+
+static APP_TOKEN: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+
+fn app_token_slot() -> &'static Mutex<Option<(String, Instant)>> {
+    APP_TOKEN.get_or_init(|| Mutex::new(None))
 }
 
 /// Hay credenciales de aplicación en el entorno (vía fiable cuando el token
@@ -1525,8 +1563,16 @@ fn spotify_playlist(id: &str) -> Result<PlaylistInfo, String> {
 
     let mut playlist = parse_spotify_playlist(&body, id)?;
     let mut next = spotify_next_url(&body);
+    // Tope duro de páginas: si Spotify devolviera el mismo `next` (o una
+    // página sin pistas), el bucle de abajo pedía enlaces para siempre.
+    let mut pages = 0usize;
+    let max_pages = MAX_PLAYLIST_TRACKS / 50 + 2;
     while playlist.tracks.len() < MAX_PLAYLIST_TRACKS {
         let Some(url) = next.take() else { break };
+        pages += 1;
+        if pages > max_pages {
+            break;
+        }
         // Si falla una página extra se devuelve lo que ya hay: importar 200 de
         // 300 pistas es mejor que no importar nada.
         let Ok(response) = client.get(&url).bearer_auth(&token).send() else {
@@ -1538,8 +1584,17 @@ fn spotify_playlist(id: &str) -> Result<PlaylistInfo, String> {
         let Ok(page) = response.json::<Value>() else {
             break;
         };
-        playlist.tracks.extend(parse_spotify_tracks(&page));
-        next = spotify_next_url(&page);
+        let added = parse_spotify_tracks(&page);
+        // Una página vacía con `next` repetido sería un bucle infinito.
+        if added.is_empty() {
+            break;
+        }
+        playlist.tracks.extend(added);
+        let upcoming = spotify_next_url(&page);
+        if upcoming.as_deref() == Some(url.as_str()) {
+            break;
+        }
+        next = upcoming;
     }
     playlist.tracks.truncate(MAX_PLAYLIST_TRACKS);
     Ok(playlist)

@@ -116,10 +116,15 @@ impl Player {
             fail,
         };
         player.wait_ready(Duration::from_millis(2_500)).await;
+        // Cualquier fallo al arrancar mpv (dispositivo de audio ocupado, `--ao`
+        // inválido, binario ausente) invalida el motor. Antes solo se abortaba
+        // si el mensaje decía "No such file": la UI se quedaba con un
+        // reproductor fantasma al que todos los `load` se perdían.
+        if player.socket.exists() {
+            return Ok(player);
+        }
         if let Some(err) = player.failure() {
-            if err.contains("No such file") || err.contains("not found") {
-                bail!("{err}");
-            }
+            bail!("{err}");
         }
         Ok(player)
     }

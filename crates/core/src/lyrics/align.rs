@@ -215,10 +215,10 @@ fn longest_match(
     let mut best = (a_begin, b_begin, 0);
     let mut previous = vec![0usize; width + 1];
     let mut current = vec![0usize; width + 1];
-    for i in a_begin..a_end {
+    for (i, &a_value) in a.iter().enumerate().take(a_end).skip(a_begin) {
         current.fill(0);
-        for j in b_begin..b_end {
-            if a[i] == b[j] {
+        for (j, &b_value) in b.iter().enumerate().take(b_end).skip(b_begin) {
+            if a_value == b_value {
                 let run = previous[j - b_begin] + 1;
                 current[j - b_begin + 1] = run;
                 if run > best.2 {
@@ -258,6 +258,10 @@ impl Tokens {
         (table, ids)
     }
 }
+
+/// Celdas máximas de la tabla de alineación (~8 MB de f64). Por encima se
+/// prefiere no alinear antes que bloquear el worker varios minutos.
+const MAX_ALIGN_CELLS: usize = 1_000_000;
 
 struct Similarity<'a> {
     tokens: &'a Tokens,
@@ -610,6 +614,12 @@ pub fn align_lines(
         }
     }
 
+    // Tope del Needleman-Wunsch: la tabla es O(n·m) en f64 y cada celda puede
+    // pedir una similitud con allocaciones. Con una letra de 1.000 tokens y una
+    // transcripción de 3.000 eran 3 M celdas y cientos de MB dentro del worker.
+    if lyric_ids.len().saturating_mul(asr_ids.len()) > MAX_ALIGN_CELLS {
+        return None;
+    }
     let mapping = mapping(&lyric_ids, &asr_ids, &text_tokens);
     if mapping.is_empty() {
         return None;

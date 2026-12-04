@@ -834,7 +834,7 @@ pub(super) fn draw_search(app: &mut App, buf: &mut Buffer, layout: &Layout, pal:
     } else {
         let mut used: usize = rows[start..=selected_row]
             .iter()
-            .map(|row| height_of(row))
+            .map(&height_of)
             .sum();
         while used > available && start < selected_row {
             used = used.saturating_sub(height_of(&rows[start]));

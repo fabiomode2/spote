@@ -240,7 +240,7 @@ impl App {
         let description = self.playlist_form.description.trim().to_string();
         let cover = self.playlist_form.cover.trim().to_string();
         let cover_url = cover.starts_with("http").then(|| cover.clone());
-        let cover_key = (!cover.is_empty() && !cover.starts_with("http")).then(|| cover.as_str());
+        let cover_key = (!cover.is_empty() && !cover.starts_with("http")).then_some(cover.as_str());
         match self
             .lib
             .create_playlist_full(&name, &description, cover_key, cover_url.as_deref())
@@ -271,7 +271,6 @@ impl App {
     }
 
     /// Pista sobre la que actuar (búsqueda o biblioteca) para añadir a lista.
-
     fn context_key(&self) -> Option<String> {
         match self.tab {
             Tab::Search => match self.search_entry(self.search.selected) {

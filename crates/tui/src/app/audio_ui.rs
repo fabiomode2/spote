@@ -15,7 +15,6 @@ impl App {
         self.tab = Tab::Audio;
         self.audio_selected = 0;
         self.focus = Pane::Center;
-        self.needs_redraw = true;
     }
 
     /// Teclas de la pestaña de audio. Devuelve `true` si la tecla era suya:
@@ -24,7 +23,6 @@ impl App {
         match key.code {
             KeyCode::Esc => {
                 self.tab = Tab::Now;
-                self.needs_redraw = true;
             }
             KeyCode::Up | KeyCode::Char('k') => self.adjust_audio(1),
             KeyCode::Down | KeyCode::Char('j') => self.adjust_audio(-1),
@@ -50,7 +48,6 @@ impl App {
             }
             _ => return false,
         }
-        self.needs_redraw = true;
         true
     }
 
@@ -90,12 +87,10 @@ impl App {
             }
             _ => {}
         }
-        self.needs_redraw = true;
     }
 
     pub fn move_audio_selection(&mut self, delta: i32) {
         self.audio_selected = (self.audio_selected as i32 + delta).rem_euclid(16) as usize;
-        self.needs_redraw = true;
     }
 
     /// Texto corto del control seleccionado para que la pestaña diga siempre
@@ -230,8 +225,7 @@ impl App {
 
     pub(super) fn audio_changed(&mut self) {
         self.apply_audio_fx();
-        self.cfg.save().ok();
-        self.needs_redraw = true;
+        self.save_config();
     }
 
     pub(super) fn handle_audio_action(&mut self, action: Action) {

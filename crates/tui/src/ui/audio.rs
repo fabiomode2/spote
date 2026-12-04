@@ -115,10 +115,7 @@ pub(super) fn draw_audio_tab(app: &mut App, buf: &mut Buffer, layout: &Layout, p
     y += 2;
 
     // Tarjeta de nivelación automática entre pistas.
-    let card_h = (inner.y + inner.height)
-        .saturating_sub(y)
-        .min(3)
-        .max(2);
+    let card_h = (inner.y + inner.height).saturating_sub(y).clamp(2, 3);
     let card = Rect::new(inner.x, y, inner.width, card_h);
     let on = cfg.normalize_tracks;
     fill_soft(
@@ -259,6 +256,7 @@ pub(super) fn draw_audio_tab(app: &mut App, buf: &mut Buffer, layout: &Layout, p
 }
 
 /// Chip de estado alineado a la derecha. Devuelve la nueva coordenada derecha.
+#[allow(clippy::too_many_arguments)] // primitiva de dibujo
 fn audio_toggle_chip(
     app: &mut App,
     buf: &mut Buffer,

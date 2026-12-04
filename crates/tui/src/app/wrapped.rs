@@ -6,7 +6,6 @@ impl App {
         self.wrapped_all_time = false;
         self.reload_wrapped();
         self.overlay = Overlay::Wrapped;
-        self.needs_redraw = true;
     }
 
     pub(super) fn reload_wrapped(&mut self) {

@@ -808,7 +808,7 @@ pub(super) fn draw_effects(app: &mut App, buf: &mut Buffer, layout: &Layout, pal
         let check = Rect::new(chip_rect.x, py, 2, 1);
         app.hit.add(check, Action::VizToggleEffect(i));
     }
-    y += ((presets.len() + per_row - 1) / per_row + 1) as u16;
+    y += (presets.len().div_ceil(per_row) + 1) as u16;
 
     // Capas.
     text_at(

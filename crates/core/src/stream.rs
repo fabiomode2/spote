@@ -35,7 +35,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -59,6 +59,8 @@ const CACHE_TTL: Duration = Duration::from_secs(25 * 60);
 const EXPIRY_MARGIN: Duration = Duration::from_secs(5 * 60);
 /// Cadencia del sondeo de `Child::try_wait`.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Prefetch aparcados como máximo; los más viejos se descartan.
+const MAX_DEFERRED: usize = 2;
 /// Resultados que se piden a cada variante de búsqueda.
 const SEARCH_RESULTS: usize = 8;
 /// Diferencia de duración que se considera un match estricto.
@@ -217,7 +219,7 @@ type FileCache = Arc<Mutex<HashMap<String, CachedFile>>>;
 /// el valor al empezar y mata el `yt-dlp` en vuelo en cuanto ve otro valor:
 /// saltar de pista no espera a que expire un timeout de 45 s o de 3 min.
 #[derive(Clone)]
-struct Cancel {
+pub(crate) struct Cancel {
     generation: Arc<AtomicU64>,
     mine: u64,
 }
@@ -419,6 +421,12 @@ fn worker(
             } else {
                 deferred.push_back(job);
             }
+        }
+        // Sin cota, saltar de pista dejaba decenas de prefetch abandonados que
+        // el worker ejecutaba después (cada uno hasta 3 min de descarga) para
+        // una UI que ya no los escucha.
+        while deferred.len() > MAX_DEFERRED {
+            deferred.pop_front();
         }
 
         let job = if let Some(job) = newest_play {
@@ -780,7 +788,7 @@ fn search(
                     if score >= STRONG_MATCH_SCORE {
                         return Ok(candidate);
                     }
-                    let better = best.as_ref().map_or(true, |(best_score, known)| {
+                    let better = best.as_ref().is_none_or(|(best_score, known)| {
                         score > *best_score
                             || (score == *best_score && tie_break(&candidate, known))
                     });
@@ -1330,7 +1338,7 @@ fn has_unwanted_noise(
             "actuacion",
         ]
         .iter()
-        .any(|term| contains_phrase(&wanted, *term))
+        .any(|term| contains_phrase(&wanted, term))
     {
         return true;
     }
@@ -1374,7 +1382,7 @@ fn has_unwanted_noise(
         "extended",
     ];
     for noise in TITLE_NOISE {
-        if contains_phrase(&title, *noise) && !contains_phrase(&wanted, *noise) {
+        if contains_phrase(&title, noise) && !contains_phrase(&wanted, noise) {
             return true;
         }
     }
@@ -1395,7 +1403,7 @@ fn has_unwanted_noise(
         "lyrics",
     ];
     for noise in CHANNEL_NOISE {
-        if contains_phrase(&channel, *noise) && !contains_phrase(&wanted, *noise) {
+        if contains_phrase(&channel, noise) && !contains_phrase(&wanted, noise) {
             return true;
         }
     }
@@ -1661,7 +1669,7 @@ fn is_allowed_media_url(url: &str) -> bool {
 
     // Autoridad = hasta la primera barra, interrogación o almohadilla.
     let authority = rest
-        .split(|ch| matches!(ch, '/' | '?' | '#'))
+        .split(['/', '?', '#'])
         .next()
         .unwrap_or_default();
     // Una autoridad real no lleva espacios ni barras invertidas; rechazarlas
@@ -1842,7 +1850,11 @@ pub fn ytdlp_available() -> bool {
 
 /// Ejecuta yt-dlp y convierte timeout, cancelación, salida no cero y stderr en
 /// errores accionables.
-fn run_ytdlp(args: &[String], timeout: Duration, cancel: Option<&Cancel>) -> Result<CommandOutput> {
+pub(crate) fn run_ytdlp(
+    args: &[String],
+    timeout: Duration,
+    cancel: Option<&Cancel>,
+) -> Result<CommandOutput> {
     let bin = ytdlp_bin();
     let output = run_with_timeout(&bin, args, timeout, cancel)?;
 
@@ -1866,29 +1878,53 @@ fn run_ytdlp(args: &[String], timeout: Duration, cancel: Option<&Cancel>) -> Res
 /// Ejecuta un proceso con timeout/cancelación y captura stdout/stderr sin
 /// bloquear los pipes. Si expira o lo sustituye otra pista se mata y se espera:
 /// no quedan hijos zombie.
-fn run_with_timeout(
+/// Mata el proceso y **todo su grupo** (yt-dlp + ffmpeg). Sin grupo propio,
+/// `kill()` solo alcanzaba al padre y el nieto seguía escribiendo el fichero.
+fn kill_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        if let Ok(pid) = i32::try_from(child.id()) {
+            // Negativo = grupo entero; si el grupo ya no existe, `kill` falla y
+            // el `child.kill()` de abajo sigue cubriendo al padre.
+            unsafe {
+                libc::kill(-pid, libc::SIGTERM);
+            }
+        }
+    }
+    let _ = child.kill();
+}
+
+pub(crate) fn run_with_timeout(
     bin: &str,
     args: &[String],
     timeout: Duration,
     cancel: Option<&Cancel>,
 ) -> Result<CommandOutput> {
-    let mut child = Command::new(bin)
+    let mut command = Command::new(bin);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| {
-            format!("no se pudo ejecutar {bin}; instala yt-dlp o define SPOTE_YTDLP")
-        })?;
+        .stderr(Stdio::piped());
+    // Grupo propio: yt-dlp lanza `ffmpeg` como nieto y matar solo al padre
+    // dejaba al nieto escribiendo el `.part` que el llamador borra acto seguido
+    // (pista truncada servida como buena).
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().with_context(|| {
+        format!("no se pudo ejecutar {bin}; instala yt-dlp o define SPOTE_YTDLP")
+    })?;
 
     let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
+        kill_tree(&mut child);
         let _ = child.wait();
         return Err(anyhow!("{bin} no expone stdout"));
     };
     let Some(stderr) = child.stderr.take() else {
-        let _ = child.kill();
+        kill_tree(&mut child);
         let _ = child.wait();
         return Err(anyhow!("{bin} no expone stderr"));
     };
@@ -1904,14 +1940,14 @@ fn run_with_timeout(
             Ok(None) => {
                 if cancel.is_some_and(Cancel::requested) {
                     cancelled = true;
-                    let _ = child.kill();
+                    kill_tree(&mut child);
                     break child
                         .wait()
                         .with_context(|| format!("esperando a {bin} tras cancelarlo"))?;
                 }
                 if started.elapsed() >= timeout {
                     timed_out = true;
-                    let _ = child.kill();
+                    kill_tree(&mut child);
                     break child
                         .wait()
                         .with_context(|| format!("esperando a {bin} tras matarlo"))?;
@@ -1938,12 +1974,12 @@ fn run_with_timeout(
     })
 }
 
-struct CommandOutput {
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    timed_out: bool,
-    cancelled: bool,
+pub(crate) struct CommandOutput {
+    pub(crate) status: ExitStatus,
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: Vec<u8>,
+    pub(crate) timed_out: bool,
+    pub(crate) cancelled: bool,
 }
 
 fn read_pipe(mut pipe: impl Read) -> Vec<u8> {

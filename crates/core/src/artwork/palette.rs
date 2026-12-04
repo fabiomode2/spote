@@ -47,7 +47,7 @@ impl PaletteVariant {
         }
     }
 
-    pub fn from_str(text: &str) -> Option<Self> {
+    pub fn parse(text: &str) -> Option<Self> {
         match text {
             "cover" | "portada" => Some(Self::Cover),
             "vibrant" | "vibrante" => Some(Self::Vibrant),
@@ -203,7 +203,7 @@ impl Palette {
     pub fn variant(&self, kind: PaletteVariant) -> Self {
         let white = (255, 255, 255);
         match kind {
-            PaletteVariant::Cover => self.clone(),
+            PaletteVariant::Cover => *self,
             PaletteVariant::Vibrant => Self::from_accents(
                 legible(self.primary, 0.70, 0.68, 0.96),
                 legible(self.secondary, 0.66, 0.62, 0.94),
@@ -403,11 +403,12 @@ pub fn extract_palette(img: &DynamicImage) -> Option<(Rgb, Rgb)> {
         let (hue, sat, value) = rgb_to_hsv(color);
         // Preferencia por brillo medio-alto: los oscuros dominan la portada
         // pero no representan su color.
-        let brightness = (1.0 - (value - 0.66).abs()).max(0.25);
-        let _score = count as f32 * (0.12 + sat) * brightness;
         candidates.push((color, hue, sat, value, count));
     }
-    candidates.sort_by(|a, b| b.4.cmp(&a.4).then_with(|| b_score(a).total_cmp(&b_score(b))));
+    // El score (saturación + brillo) manda y el conteo solo desempata: antes se
+    // ordenaba por conteo y el primario acababa siendo el fondo plano de la
+    // portada en vez de su color.
+    candidates.sort_by(|a, b| b_score(b).total_cmp(&b_score(a)).then_with(|| b.4.cmp(&a.4)));
 
     let primary = candidates.first()?;
     let primary_color = primary.0;

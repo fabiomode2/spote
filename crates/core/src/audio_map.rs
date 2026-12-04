@@ -398,13 +398,15 @@ impl PcmDecoder {
                 }
             }
         }
-        let mut pairs = bytes.chunks_exact(2);
-        for pair in pairs.by_ref() {
-            self.samples
-                .push(scale(i16::from_le_bytes([pair[0], pair[1]])));
-        }
-        if let Some(&last) = pairs.remainder().first() {
-            self.carry = Some(last);
+        for pair in bytes.chunks(2) {
+            match pair {
+                [low, high] => self
+                    .samples
+                    .push(scale(i16::from_le_bytes([*low, *high]))),
+                // Byte suelto: se arrastra al siguiente bloque.
+                [last] => self.carry = Some(*last),
+                _ => {}
+            }
         }
         &self.samples
     }

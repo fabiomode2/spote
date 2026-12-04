@@ -273,11 +273,25 @@ impl Recorder {
 
         Ok(Recording {
             path,
-            track: self.track,
+            track: self.track.clone(),
             seconds,
             peak_db,
             gain_db,
         })
+    }
+}
+
+/// Cualquier salida sin `finish` (Ctrl-C, un `?`, un error de ffmpeg) deja la
+/// captura parada y borra el máster temporal. Sin esto, `parec` y `ffmpeg`
+/// seguían vivos escribiendo el WAV a 44,1 kHz (~1,4 GB por hora).
+impl Drop for Recorder {
+    fn drop(&mut self) {
+        let _ = self.parec.kill();
+        let _ = self.parec.wait();
+        let _ = self.encoder.kill();
+        let _ = self.encoder.wait();
+        let _ = std::fs::remove_file(&self.master);
+        let _ = std::fs::remove_dir(&self.work_dir);
     }
 }
 

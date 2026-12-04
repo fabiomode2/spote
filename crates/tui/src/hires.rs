@@ -42,10 +42,20 @@ pub struct HiResState {
     thumbs: std::collections::HashMap<String, ThumbImage>,
     thumb_seq: u32,
     /// Hash de contenido de cada PNG de miniatura, calculado una vez. La
-    /// entrada guarda también el tamaño: si cambia, se recalcula. Antes la
-    /// clave era `(String, usize)` y se asignaba una cadena nueva en cada
-    /// frame.
-    thumb_prints: std::collections::HashMap<String, (usize, u64)>,
+    /// entrada guarda `(tamaño, huella)` del PNG: si cambia cualquiera de los
+    /// dos, se recalcula. Antes solo se comparaba el tamaño y un PNG que
+    /// cambiaba de contenido sin cambiar de longitud no se repintaba.
+    thumb_prints: std::collections::HashMap<String, ((usize, u64), u64)>,
+}
+
+/// Huella barata (16 muestras + cola) del PNG, para detectar cambios de
+/// contenido sin recalcular `content_hash` en cada frame.
+fn quick_hash(bytes: &[u8]) -> u64 {
+    let mut hash = bytes.len() as u64;
+    for byte in bytes.iter().step_by(97).take(16) {
+        hash = hash.wrapping_mul(31).wrapping_add(u64::from(*byte));
+    }
+    hash ^ u64::from(*bytes.last().unwrap_or(&0))
 }
 
 impl HiResState {
@@ -319,14 +329,17 @@ impl HiResState {
     /// El mismo PNG se reutiliza en todas las miniaturas de una pista; su
     /// hash también. Solo se asigna una cadena nueva cuando falta la entrada.
     fn print_of(&mut self, image_key: &str, png: &[u8]) -> u64 {
-        if let Some((len, value)) = self.thumb_prints.get(image_key) {
-            if *len == png.len() {
+        // La clave del caché incluye un hash corto del contenido: comparar solo
+        // la longitud devolvía el hash viejo cuando el PNG cambiaba de paleta
+        // sin cambiar de tamaño, y la terminal no repintaba la imagen.
+        let stamp = (png.len(), quick_hash(png));
+        if let Some((cached, value)) = self.thumb_prints.get(image_key) {
+            if *cached == stamp {
                 return *value;
             }
         }
         let value = content_hash(png);
-        self.thumb_prints
-            .insert(image_key.to_string(), (png.len(), value));
+        self.thumb_prints.insert(image_key.to_string(), (stamp, value));
         value
     }
 }

@@ -67,6 +67,8 @@ pub enum SocialEvent {
     },
     /// Offset estimado cliente→servidor en ms (positivo = servidor adelantado).
     Clock(i64),
+    /// Muestra suelta del reloj (respuesta a un `Ping` del WebSocket).
+    ClockSample { offset: i64, rtt: i64 },
 }
 
 pub struct Social {
@@ -504,10 +506,14 @@ where
                             )));
                         }
                         ServerMsg::Pong { t0, t1 } => {
+                            // El RTT y el offset se calculaban y se tiraban: tras
+                            // un suspend/resume o un salto de reloj, `server_now()`
+                            // se quedaba con el offset del arranque y las salas
+                            // corregían la posición constantemente.
                             let now = now_ms();
-                            let rtt = now - t0;
+                            let rtt = now.saturating_sub(t0);
                             let offset = ((t1 - t0) + (t1 - now)) / 2;
-                            let _ = (rtt, offset);
+                            let _ = events.send(SocialEvent::ClockSample { offset, rtt });
                         }
                         ServerMsg::RoomState { state, members } => {
                             let _ = events.send(SocialEvent::Room(Room {

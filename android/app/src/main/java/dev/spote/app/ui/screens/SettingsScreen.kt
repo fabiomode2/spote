@@ -45,10 +45,12 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -59,6 +61,9 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import dev.spote.app.BuildConfig
 import dev.spote.app.logging.ActionLog
 import dev.spote.app.setup.QrCodeImage
@@ -137,7 +142,13 @@ fun SettingsScreen(
     val avatarLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent(),
     ) { uri -> uri?.let(onAvatarSelected) }
-    var cacheSize by remember { mutableLongStateOf(dirSize(context.cacheDir)) }
+    // El tamaño se mide en IO: recorrer el árbol de caché (incluida la de Coil)
+    // en composición bloqueaba el hilo principal cientos de ms.
+    val scope = rememberCoroutineScope()
+    var cacheSize by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(Unit) {
+        cacheSize = withContext(Dispatchers.IO) { dirSize(context.cacheDir) }
+    }
     val freeSpace = remember {
         runCatching { StatFs(context.filesDir.path).availableBytes }.getOrDefault(0L)
     }
@@ -256,8 +267,12 @@ fun SettingsScreen(
                     subtitle = "Portadas y letras temporales · ${formatBytes(cacheSize)}",
                     icon = Icons.Rounded.DeleteSweep,
                     onClick = {
-                        context.cacheDir.listFiles()?.forEach { it.deleteRecursively() }
-                        cacheSize = 0L
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                context.cacheDir.listFiles()?.forEach { it.deleteRecursively() }
+                            }
+                            cacheSize = 0L
+                        }
                     },
                 )
             }

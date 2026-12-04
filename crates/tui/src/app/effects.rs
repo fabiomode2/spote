@@ -26,8 +26,7 @@ impl App {
         } else {
             self.cfg.ui.effects_enabled.push(name.to_string());
         }
-        self.cfg.save().ok();
-        self.needs_redraw = true;
+        self.save_config();
     }
 
     pub fn effects_selected_name(&self) -> Option<&'static str> {
@@ -53,8 +52,7 @@ impl App {
             if let Some(index) = crate::viz::preset_by_name(preset.name) {
                 self.viz.set_preset(index);
                 self.cfg.ui.viz = preset.name.to_string();
-                self.cfg.save().ok();
-                self.needs_redraw = true;
+                self.save_config();
             }
         }
     }

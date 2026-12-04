@@ -23,6 +23,9 @@ pub enum AppError {
     TooManyRequests(String),
     #[error("{0}")]
     Conflict(String),
+    /// Reintentable (SQLite ocupado, mantenimiento). Lleva `Retry-After`.
+    #[error("{0}")]
+    ServiceUnavailable(String),
     #[error("{0}")]
     Internal(String),
 }
@@ -36,6 +39,7 @@ impl AppError {
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
             AppError::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             AppError::Conflict(_) => StatusCode::CONFLICT,
+            AppError::ServiceUnavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -48,6 +52,7 @@ impl AppError {
             | AppError::NotFound(m)
             | AppError::TooManyRequests(m)
             | AppError::Conflict(m)
+            | AppError::ServiceUnavailable(m)
             | AppError::Internal(m) => m,
         }
     }
@@ -71,6 +76,23 @@ impl IntoResponse for AppError {
 
 impl From<rusqlite::Error> for AppError {
     fn from(error: rusqlite::Error) -> Self {
+        // El código extendido importa: un `SQLITE_BUSY` es «reintenta» y una
+        // violación de unicidad es «no lo intentes», no un 500 genérico.
+        if let rusqlite::Error::SqliteFailure(inner, _) = &error {
+            match inner.code {
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
+                    tracing::warn!(%error, "sqlite ocupado");
+                    return AppError::ServiceUnavailable(
+                        "database busy, retry".to_string(),
+                    );
+                }
+                rusqlite::ErrorCode::ConstraintViolation => {
+                    tracing::warn!(%error, "sqlite constraint");
+                    return AppError::Conflict("already exists".to_string());
+                }
+                _ => {}
+            }
+        }
         tracing::error!(%error, "sqlite error");
         AppError::Internal("database error".to_string())
     }

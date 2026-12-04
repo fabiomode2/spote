@@ -61,8 +61,7 @@ impl App {
                     self.viz.paused = false;
                     self.cycle_viz(1);
                     self.cfg.ui.viz = self.viz.preset_name().to_string();
-                    self.cfg.save().ok();
-                    self.needs_redraw = true;
+                    self.save_config();
                 }
                 MiniCommand::Quit => {}
             }

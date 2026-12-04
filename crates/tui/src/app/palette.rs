@@ -17,7 +17,6 @@ impl App {
         self.palette_variant = variant;
         let chosen = self.dominant.variant(variant);
         self.palette.go(chosen);
-        self.needs_redraw = true;
     }
 
     pub fn palette_cancel(&mut self) {
@@ -25,7 +24,6 @@ impl App {
         let chosen = self.dominant.variant(self.palette_original);
         self.palette.go(chosen);
         self.overlay = Overlay::None;
-        self.needs_redraw = true;
     }
 
     /// `save_album` guarda el override por álbum; si no, solo cambia el
@@ -34,7 +32,7 @@ impl App {
         let variant = PaletteVariant::ALL[self.palette_selected.min(PaletteVariant::ALL.len() - 1)];
         self.palette_variant = variant;
         self.cfg.ui.palette_variant = variant.config_value().to_string();
-        self.cfg.save().ok();
+        self.save_config();
         if save_album {
             if let Some(key) = self.current_album_palette_key() {
                 self.lib.set_setting(&key, variant.config_value()).ok();
@@ -52,6 +50,5 @@ impl App {
         let chosen = self.dominant.variant(variant);
         self.palette.go(chosen);
         self.overlay = Overlay::None;
-        self.needs_redraw = true;
     }
 }

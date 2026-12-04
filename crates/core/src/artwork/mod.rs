@@ -72,7 +72,7 @@ impl ArtMode {
         }
     }
 
-    pub fn from_str(text: &str) -> Option<Self> {
+    pub fn parse(text: &str) -> Option<Self> {
         match text {
             "dither" | "pixel" | "pixelado" => Some(Self::Dither),
             "half" | "halfblocks" | "media" | "half-res" => Some(Self::Half),

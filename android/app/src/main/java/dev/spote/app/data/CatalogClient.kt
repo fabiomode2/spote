@@ -70,7 +70,11 @@ object CatalogClient {
     }
 
     suspend fun album(provider: String, id: String): Album = withContext(Dispatchers.IO) {
-        require(provider == "deezer" || provider.isBlank()) { "Proveedor no soportado: $provider" }
+        if (provider.isNotBlank() && provider != "deezer") {
+            // `require` lanzaba IllegalArgumentException, que el llamador no
+            // captura: mataba la corrutina en vez de mostrar un error de catálogo.
+            throw IOException("Proveedor no soportado: $provider")
+        }
         albumCache["deezer:$id"]?.let { return@withContext it }
         val root = get("/album/$id")
         val album = mapAlbumInfo(root)
@@ -131,7 +135,11 @@ object CatalogClient {
         creditsOf(root, primary, root.optString("title"))
     }
 
-    suspend fun artistById(provider: String, id: String): ArtistProfile = withContext(Dispatchers.IO) {        require(provider == "deezer" || provider.isBlank()) { "Proveedor no soportado: $provider" }
+    suspend fun artistById(provider: String, id: String): ArtistProfile = withContext(Dispatchers.IO) {        if (provider.isNotBlank() && provider != "deezer") {
+            // `require` lanzaba IllegalArgumentException, que el llamador no
+            // captura: mataba la corrutina en vez de mostrar un error de catálogo.
+            throw IOException("Proveedor no soportado: $provider")
+        }
         artistCache["deezer:$id"]?.let { return@withContext it }
         val root = get("/artist/$id")
         val artist = mapArtist(root) ?: throw IOException("artista vacío")
@@ -435,10 +443,15 @@ object CatalogClient {
         }.distinctBy { it.id }
     }
 
+    // Compiladas una sola vez: `Regex(...)` dentro de la función se recompilaba
+    // en cada llamada, y esto se usa en bucles de comparación de álbumes.
+    private val MARKS = Regex("\\p{M}+")
+    private val NON_ALNUM = Regex("[^a-z0-9]+")
+
     private fun norm(value: String): String = Normalizer.normalize(value, Normalizer.Form.NFD)
-        .replace(Regex("\\p{M}+"), "")
+        .replace(MARKS, "")
         .lowercase(Locale.ROOT)
-        .replace(Regex("[^a-z0-9]+"), " ")
+        .replace(NON_ALNUM, " ")
         .trim()
 
     private fun fallbackKey(artist: String, title: String, durationMs: Long): String {

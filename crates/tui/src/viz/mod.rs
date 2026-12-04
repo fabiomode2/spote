@@ -96,6 +96,7 @@ impl Layer {
     }
 
     /// Línea de Bresenham (para estelas y aristas).
+    #[allow(clippy::too_many_arguments)] // primitiva de dibujo
     pub fn line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, ch: char, fg: Rgb, alpha: f32) {
         let dx = (x1 - x0).abs();
         let dy = -(y1 - y0).abs();
@@ -437,7 +438,7 @@ pub const PRESETS: &[Preset] = &[
 /// Rotación por defecto de la franja (`v`): los cinco presets activos de
 /// fábrica. `lcd`, `rack` y `stage` siguen disponibles a mano en `e` y en
 /// ajustes, pero no entran en la rotación.
-pub const DEFAULT_ROTATION: [&'static str; 5] = ["clean", "aurora", "bloom", "crt", "braille"];
+pub const DEFAULT_ROTATION: [&str; 5] = ["clean", "aurora", "bloom", "crt", "braille"];
 
 /// Índice de un preset en `PRESETS` por nombre. La rotación y los ajustes lo
 /// usan para resolver un nombre sin recorrer el catálogo a mano.

@@ -352,9 +352,8 @@ pub(super) fn draw_nav(app: &mut App, buf: &mut Buffer, layout: &Layout, pal: &P
             fill(buf, row, mix(pal.surface, pal.primary, 0.22 + pulse * 0.10));
             put(buf, row.x, y, "▍", color(pal.primary), None);
         }
-        let fg = if active {
-            pal.text
-        } else if app.hover == Some(Action::Tab(tab)) {
+        let hovered = app.hover == Some(Action::Tab(tab));
+        let fg = if active || hovered {
             pal.text
         } else {
             pal.muted

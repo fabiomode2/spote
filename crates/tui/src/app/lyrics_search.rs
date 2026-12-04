@@ -15,7 +15,6 @@ impl App {
             ..LyricsSearchState::default()
         });
         self.overlay = Overlay::None;
-        self.needs_redraw = true;
         self.run_lyrics_search();
     }
 
@@ -40,7 +39,6 @@ impl App {
 
     pub fn close_lyrics_search(&mut self) {
         self.lyrics_search = None;
-        self.needs_redraw = true;
     }
 
     pub fn select_lyrics_candidate(&mut self, index: usize) {
@@ -101,7 +99,6 @@ impl App {
             }
             _ => {}
         }
-        self.needs_redraw = true;
         true
     }
 

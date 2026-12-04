@@ -467,8 +467,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val enriched = album.tracks.map { track ->
                 async {
                     val providerId = track.providerId ?: return@async track
+                    // Dentro de `withCatalog`: sin el mutex del catálogo se
+                    // lanzaban N peticiones a la vez a Deezer y llegaba el 429.
                     val credits = runCatching {
-                        CatalogClient.trackCredits(track.provider ?: "deezer", providerId)
+                        withCatalog {
+                            CatalogClient.trackCredits(track.provider ?: "deezer", providerId)
+                        }
                     }.getOrNull().orEmpty()
                     if (credits.size > 1) {
                         track.copy(
@@ -880,6 +884,20 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }.getOrNull().orEmpty()
             if (credits.size <= 1) return@launch
             val joined = credits.joinToString(", ")
+            if (_state.value.library.tracks.any { it.key == track.key }) {
+                withContext(Dispatchers.IO) {
+                    runCatching {
+                        bridge?.updateTrackMetadata(
+                            key = track.key,
+                            artist = joined,
+                            title = track.title,
+                            album = track.album,
+                            durationMs = track.durationMs,
+                            artUrl = track.cover.remoteUrl,
+                        )
+                    }
+                }
+            }
             _state.update { ui ->
                 ui.mapTrack(track.key) { current ->
                     current.copy(artist = joined, artists = credits)
@@ -1121,6 +1139,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    /** Descarga todas las pistas remotas del álbum que aún no estén bajadas. */
+    fun downloadAlbum(albumId: String) {
+        val album = album(albumId) ?: return
+        val pending = album.tracks.filter { it.isRemote && !it.downloaded && !downloadJobs.containsKey(it.key) }
+        if (pending.isEmpty()) {
+            viewModelScope.launch { _messages.emit("No queda nada por descargar en «${album.title}»") }
+            return
+        }
+        viewModelScope.launch { _messages.emit("Descargando ${pending.size} pistas de «${album.title}»") }
+        pending.forEach { toggleDownload(it.key) }
+    }
+
     /** Descarga una pista remota, la indexa en el SQLite del core y refresca la UI. */
     private fun downloadRemote(track: Track) {
         if (downloadJobs.containsKey(track.key)) return
@@ -1217,7 +1247,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             _messages.emit("Descargada «$label»")
         }
         downloadJobs[track.key] = job
-        job.invokeOnCompletion { downloadJobs.remove(track.key) }
+        // `remove(key, job)`: con `remove(key)` el `invokeOnCompletion` de un job
+        // cancelado borraba la entrada del nuevo, dejando dos descargas del
+        // mismo fichero y `cancelDownload` sin efecto.
+        job.invokeOnCompletion { downloadJobs.remove(track.key, job) }
     }
 
     /** Fusiona duplicados del core con copia de seguridad previa. */
