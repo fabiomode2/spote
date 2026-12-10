@@ -118,3 +118,12 @@ Refusal is correct only on a Boundary match. A refusal that cannot name one of t
   qué es y cuánto esperas, o paralelízalo con lo demás.
 - Consulta el estado cuando haga falta, no por rutina: una llamada, y si el
   dato ya está en contexto, no lo vuelvas a pedir.
+
+## Disco
+
+- `target/` se come decenas de GB y la partición de casa es pequeña. Después
+  de una tanda larga de builds, tests o releases: `cargo clean` (o al menos
+  `rm -rf target/release`). Antes de compilar en bucle, mira `df -h /home`.
+- Los temporales de pruebas van a `/tmp`, y se borran al terminar la tarea.
+- Si un build muere con «No space left on device», lo primero es `df -h` y
+  `du -sh target`, no volver a lanzarlo.

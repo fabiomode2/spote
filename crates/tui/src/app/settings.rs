@@ -87,6 +87,11 @@ impl App {
                 format!("{}%", self.cfg.ui.fx.mosaic_opacity.clamp(5, 50))
             }
             SettingRow::MosaicAuto => onoff(self.cfg.ui.fx.mosaic_auto),
+            SettingRow::ZenStyle => match self.cfg.ui.zen_style.as_str() {
+                "original" => "original",
+                _ => "simplificada",
+            }
+            .to_string(),
             SettingRow::FullscreenBackdrop => match self.cfg.ui.fx.fullscreen_backdrop.as_str() {
                 "black" => "negro",
                 _ => "mosaico",
@@ -283,6 +288,10 @@ impl App {
             SettingRow::MosaicMode => {
                 const MODES: [&str; 4] = ["half", "plain", "dither", "braille"];
                 self.cfg.ui.fx.mosaic_mode = cycle_name(&self.cfg.ui.fx.mosaic_mode, &MODES, delta);
+            }
+            SettingRow::ZenStyle => {
+                const MODES: [&str; 2] = ["simplified", "original"];
+                self.cfg.ui.zen_style = cycle_name(&self.cfg.ui.zen_style, &MODES, delta);
             }
             SettingRow::FullscreenBackdrop => {
                 const MODES: [&str; 2] = ["mosaic", "black"];

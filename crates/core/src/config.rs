@@ -210,6 +210,10 @@ pub struct UiCfg {
     pub button_pad: u8,
     /// Arranca en modo zen (solo visualización, sin portada ni letra).
     pub zen: bool,
+    /// Animación del zen: `simplified` (el efecto pinta también el fondo a
+    /// pantalla completa: más contraste y menos detalle) u `original` (tinta
+    /// sobre el fondo y el mosaico de la portada).
+    pub zen_style: String,
     /// Número de bandas del ecualizador del header.
     /// Consulta BPM/tonalidad de la pista actual en Tunebat (API no oficial).
     pub tunebat: bool,
@@ -425,6 +429,7 @@ impl Default for UiCfg {
             bar_width_pct: 70,
             button_pad: 2,
             zen: false,
+            zen_style: "simplified".into(),
             tunebat: true,
             lyrics_size: 1,
             panel_opacity: 72,

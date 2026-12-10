@@ -717,6 +717,7 @@ pub enum SettingRow {
     Cards,
     Vcenter,
     Zen,
+    ZenStyle,
     Thumb,
     ProgressInViz,
     BarWidth,
@@ -757,7 +758,7 @@ pub enum SettingRow {
 }
 
 impl SettingRow {
-    pub const ALL: [SettingRow; 46] = [
+    pub const ALL: [SettingRow; 47] = [
         Self::Rotate,
         Self::RotateSecs,
         Self::RotateOff,
@@ -767,6 +768,7 @@ impl SettingRow {
         Self::Cards,
         Self::Vcenter,
         Self::Zen,
+        Self::ZenStyle,
         Self::Thumb,
         Self::ProgressInViz,
         Self::BarWidth,
@@ -838,7 +840,8 @@ impl SettingRow {
             | Self::MosaicSpeed
             | Self::MosaicBeat
             | Self::FullscreenBackdrop => "fondo",
-            Self::InstrumentBorders
+            Self::ZenStyle
+            | Self::InstrumentBorders
             | Self::EdgeFlame
             | Self::BloomPlay
             | Self::CleanSpill
@@ -865,6 +868,7 @@ impl SettingRow {
             Self::Cards => "filas con tarjeta o lista compacta",
             Self::Vcenter => "centra el bloque de paneles en vertical",
             Self::Zen => "oculta portada y letra; deja solo el efecto",
+            Self::ZenStyle => "en zen: efecto simplificado (más contraste) u original",
             Self::Thumb => "paleta, foto fiel o miniaturas apagadas",
             Self::ProgressInViz => "la barra de progreso vive en la franja del efecto",
             Self::BarWidth => "ancho de la barra de progreso",
@@ -918,6 +922,7 @@ impl SettingRow {
             Self::Cards => "tarjetas",
             Self::Vcenter => "centrar paneles",
             Self::Zen => "zen (sin portada ni letra)",
+            Self::ZenStyle => "animación del zen",
             Self::Thumb => "efecto miniaturas",
             Self::ProgressInViz => "barra en el visualizador",
             Self::BarWidth => "ancho de la barra",
@@ -980,6 +985,7 @@ impl SettingRow {
                 | Self::NavPosition
                 | Self::DetailMode
                 | Self::Backdrop
+                | Self::ZenStyle
                 | Self::MosaicMode
                 | Self::MosaicOpacity
                 | Self::FullscreenBackdrop

@@ -836,6 +836,19 @@ pub(super) fn blit_viz_cover(
     blit_layer_impl(&app.viz.output, buf, dst, src_y0, 1.0, bg_amount, scale, true);
 }
 
+/// Tinta de una celda del visualizador. Los efectos dibujan trazos con alfa
+/// 0.4-0.8: a pelo se veían finos y apagados, así que se empuja un poco la
+/// opacidad (22 %) y la luz (8 %) sin tocar la paleta.
+#[inline]
+pub(super) fn viz_ink(alpha: f32, amount: f32) -> f32 {
+    (alpha * amount * 1.22).clamp(0.0, 1.0)
+}
+
+#[inline]
+pub(super) fn viz_lit(color: Rgb) -> Rgb {
+    scale(color, 1.08)
+}
+
 /// Copia una capa ya renderizada. La usa el fondo ambiental (que vive en un
 /// canvas aparte) y el visualizador normal.
 pub(super) fn blit_layer(
@@ -888,11 +901,18 @@ fn blit_layer_impl(
             // Componer sobre la celda real: si `bg_amount` es 0, el fondo
             // (mosaico, panel o gradiente) se conserva. Antes se escribía un
             // `pal_hint` opaco y la franja tapaba el mosaico.
+            // Celda vacía del canvas sobre un glifo del fondo (el mosaico de
+            // la portada): se deja tal cual. Antes se pisaba con un espacio y
+            // el mosaico desaparecía en cuanto el efecto tapaba la pantalla.
+            if src.ch == ' ' && !cover_bg && cell.symbol() != " " {
+                continue;
+            }
             let under = match cell.bg {
                 Color::Rgb(r, g, b) => (r, g, b),
                 _ => (11, 11, 16),
             };
-            let fg = mix(under, src.fg, (src.alpha * fg_amount).clamp(0.0, 1.0));
+            let ink = viz_ink(src.alpha, fg_amount);
+            let fg = mix(under, viz_lit(src.fg), ink);
             // En modo `cover_bg` solo las celdas vacías pintan fondo: son el
             // gradiente del efecto. Los glifos conservan el fondo de debajo
             // para no crear un halo de color alrededor de cada trazo.
