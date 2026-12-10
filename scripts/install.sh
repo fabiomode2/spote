@@ -90,7 +90,7 @@ install_prebuilt() {
   if [[ -z "$version" ]]; then
     # Sin API (limita por IP): el redirect de /releases/latest ya dice el tag.
     local tag_url
-    tag_url="$(curl -fsSL -o /dev/null -w '%{redirect_url}' \
+    tag_url="$(curl -fsS -o /dev/null -w '%{redirect_url}' \
       "https://github.com/$REPO/releases/latest" 2>/dev/null || true)"
     version="${tag_url##*/}"
     version="${version#v}"
