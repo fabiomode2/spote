@@ -4002,7 +4002,7 @@ dependencies = [
 
 [[package]]
 name = "spote-android"
-version = "0.1.0"
+version = "0.5.7"
 dependencies = [
  "spote-core",
  "spote-protocol",
@@ -4012,7 +4012,7 @@ dependencies = [
 
 [[package]]
 name = "spote-core"
-version = "0.1.0"
+version = "0.5.7"
 dependencies = [
  "anyhow",
  "dirs",
@@ -4037,7 +4037,7 @@ dependencies = [
 
 [[package]]
 name = "spote-mini"
-version = "0.1.0"
+version = "0.5.7"
 dependencies = [
  "eframe",
  "image",
@@ -4047,7 +4047,7 @@ dependencies = [
 
 [[package]]
 name = "spote-protocol"
-version = "0.1.0"
+version = "0.5.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -4055,7 +4055,7 @@ dependencies = [
 
 [[package]]
 name = "spote-server"
-version = "0.1.0"
+version = "0.5.7"
 dependencies = [
  "anyhow",
  "axum",
@@ -4083,7 +4083,7 @@ dependencies = [
 
 [[package]]
 name = "spote-tui"
-version = "0.1.0"
+version = "0.5.7"
 dependencies = [
  "anyhow",
  "crossterm",
@@ -4094,6 +4094,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "spote-core",
  "spote-protocol",
  "tokio",

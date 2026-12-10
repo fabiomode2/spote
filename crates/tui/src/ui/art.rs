@@ -333,6 +333,42 @@ pub(super) fn draw_art(app: &mut App, buf: &mut Buffer, rect: Rect, pal: &Palett
     }
 }
 
+/// Vuelca un `CoverArt` en un rectángulo, escalándolo al hueco.
+///
+/// `plain` usa los colores tal cual (foto literal); si no, cada celda pasa por
+/// la rampa de la paleta.
+pub(super) fn blit_art(buf: &mut Buffer, rect: Rect, art: &CoverArt, plain: bool, pal: &Palette) {
+    for y in 0..rect.height {
+        for x in 0..rect.width {
+            let sx = (x as u32 * art.w as u32 / rect.width.max(1) as u32) as u16;
+            let sy = (y as u32 * art.h as u32 / rect.height.max(1) as u32) as u16;
+            let Some(cell) = art.cell(sx, sy) else {
+                continue;
+            };
+            let (fg, bg) = if plain {
+                (cell.fg, cell.bg.unwrap_or(pal.bg_deep))
+            } else {
+                (
+                    pal.ramp_at(luma(cell.fg)),
+                    cell.bg
+                        .map(|bg| pal.ramp_at(luma(bg)))
+                        .unwrap_or(pal.bg_deep),
+                )
+            };
+            let mut glyph = [0u8; 4];
+            let symbol: &str = cell.ch.encode_utf8(&mut glyph);
+            put(
+                buf,
+                rect.x + x,
+                rect.y + y,
+                symbol,
+                color(fg),
+                Some(color(bg)),
+            );
+        }
+    }
+}
+
 pub(super) fn draw_thumb(
     app: &mut App,
     buf: &mut Buffer,
@@ -372,35 +408,7 @@ pub(super) fn draw_thumb(
     let sufficient = exact.is_some();
     let art = exact.or_else(|| app.thumb_any(&track.key));
     if let Some(art) = art {
-        for y in 0..rect.height {
-            for x in 0..rect.width {
-                let sx = (x as u32 * art.w as u32 / rect.width.max(1) as u32) as u16;
-                let sy = (y as u32 * art.h as u32 / rect.height.max(1) as u32) as u16;
-                let Some(cell) = art.cell(sx, sy) else {
-                    continue;
-                };
-                let (fg, bg) = if mode == ThumbMode::Plain {
-                    (cell.fg, cell.bg.unwrap_or(pal.bg_deep))
-                } else {
-                    (
-                        pal.ramp_at(luma(cell.fg)),
-                        cell.bg
-                            .map(|bg| pal.ramp_at(luma(bg)))
-                            .unwrap_or(pal.bg_deep),
-                    )
-                };
-                let mut glyph = [0u8; 4];
-                let symbol: &str = cell.ch.encode_utf8(&mut glyph);
-                put(
-                    buf,
-                    rect.x + x,
-                    rect.y + y,
-                    symbol,
-                    color(fg),
-                    Some(color(bg)),
-                );
-            }
-        }
+        blit_art(buf, rect, art, mode == ThumbMode::Plain, pal);
     } else {
         // Placeholder de color estable por artista mientras llega el arte.
         let seed = spote_core::util::short_hash(&track.artist);

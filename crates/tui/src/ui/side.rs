@@ -15,6 +15,28 @@ pub(super) fn draw_side(app: &mut App, buf: &mut Buffer, layout: &Layout, pal: &
 }
 
 fn draw_queue(app: &mut App, buf: &mut Buffer, rect: Rect, pal: &Palette) {
+    // Dos colas: la que encola el usuario y la que viene por defecto del
+    // contexto (la lista, el álbum o la búsqueda desde la que se empezó). La
+    // segunda era invisible: al acabar la cola la pista siguiente «aparecía»
+    // sin ver de dónde salía.
+    let room = !app.room_queue.is_empty();
+    let queue_len = if room {
+        app.room_queue.len()
+    } else {
+        app.queue.len()
+    };
+    let default_indices = if room {
+        Vec::new()
+    } else {
+        app.default_queue_indices()
+    };
+    let title = if room {
+        "cola · sala"
+    } else if queue_len == 0 && !default_indices.is_empty() {
+        "cola · por defecto"
+    } else {
+        "cola"
+    };
     panel(
         Some(app),
         buf,
@@ -22,7 +44,7 @@ fn draw_queue(app: &mut App, buf: &mut Buffer, rect: Rect, pal: &Palette) {
         pal,
         app.focus == crate::app::Pane::Side,
         0.55,
-        Some("cola"),
+        Some(title),
         app.audio.kick_pulse,
     );
     app.hit
@@ -81,20 +103,33 @@ fn draw_queue(app: &mut App, buf: &mut Buffer, rect: Rect, pal: &Palette) {
             inner.height = inner.height.saturating_sub(now_h + 1);
         }
     }
-    let queue_len = if app.room_queue.is_empty() {
-        app.queue.len()
+    // Reparto vertical: la cola por defecto se queda la franja de abajo, bajo
+    // la línea divisoria. Con la cola del usuario vacía ocupa el panel entero.
+    let default_rect = if default_indices.is_empty() {
+        None
+    } else if queue_len == 0 {
+        (inner.height >= 2).then_some(inner)
     } else {
-        app.room_queue.len()
+        let take =
+            (default_indices.len().min(3) as u16 + 1).min(inner.height.saturating_sub(4));
+        (take >= 2).then(|| Rect::new(inner.x, inner.y + inner.height - take, inner.width, take))
     };
     if queue_len == 0 {
-        text_at(
-            buf,
-            Rect::new(inner.x, inner.y + inner.height / 2, inner.width, 1),
-            "vacía · a para encolar",
-            Style::new().fg(color(pal.dim)),
-            Alignment::Left,
-        );
+        match default_rect {
+            Some(block) => draw_default_queue(app, buf, block, &default_indices, pal),
+            None => text_at(
+                buf,
+                Rect::new(inner.x, inner.y + inner.height / 2, inner.width, 1),
+                "vacía · a para encolar",
+                Style::new().fg(color(pal.dim)),
+                Alignment::Left,
+            ),
+        }
         return;
+    }
+    if let Some(block) = default_rect {
+        // Una fila de aire entre el pie de la cola del usuario y la divisoria.
+        inner.height = inner.height.saturating_sub(block.height + 1);
     }
     let hint_row = inner.y + inner.height.saturating_sub(1);
     if app.list_cards {
@@ -141,6 +176,7 @@ fn draw_queue(app: &mut App, buf: &mut Buffer, rect: Rect, pal: &Palette) {
             };
             let thumb = Rect::new(card.x + 1, y, 6, card_h);
             draw_thumb(app, buf, thumb, &track_ref, pal);
+            let playing_now = app.now.track.as_ref().is_some_and(|now| now.key == track_ref.key);
             let text_x = thumb.x + thumb.width + 1;
             let text_w = (card.x + card.width).saturating_sub(text_x + 3);
             let mut title = title;
@@ -150,7 +186,7 @@ fn draw_queue(app: &mut App, buf: &mut Buffer, rect: Rect, pal: &Palette) {
                 text_x,
                 y,
                 &title,
-                color(if selected { pal.text } else { pal.muted }),
+                super::title_color(pal, playing_now, selected),
                 None,
             );
             let mut artist = artist;
@@ -196,6 +232,9 @@ fn draw_queue(app: &mut App, buf: &mut Buffer, rect: Rect, pal: &Palette) {
             }
             app.hit.add(remove_rect, Action::QueueRemove(index));
         }
+        if let Some(block) = default_rect {
+            draw_default_queue(app, buf, block, &default_indices, pal);
+        }
         return;
     }
 
@@ -222,16 +261,22 @@ fn draw_queue(app: &mut App, buf: &mut Buffer, rect: Rect, pal: &Palette) {
         } else if hover {
             fill(buf, row, pal.surface_alt);
         }
-        let (title, artist, pending) = if app.room_queue.is_empty() {
+        let (title, artist, pending, title_key) = if app.room_queue.is_empty() {
             let entry = &app.queue[index];
             (
                 entry.track.title.clone(),
                 entry.track.artist.clone(),
                 entry.path.is_none(),
+                entry.track.key.clone(),
             )
         } else {
             let item = &app.room_queue[index];
-            (item.track.title.clone(), item.track.artist.clone(), false)
+            (
+                item.track.title.clone(),
+                item.track.artist.clone(),
+                false,
+                item.track.key.clone(),
+            )
         };
         let remove_rect = Rect::new(row.x + row.width.saturating_sub(2), y, 2, 1);
         if app.hover == Some(Action::QueueRemove(index)) {
@@ -275,12 +320,17 @@ fn draw_queue(app: &mut App, buf: &mut Buffer, rect: Rect, pal: &Palette) {
             color(pal.secondary),
             None,
         );
+        let playing_now = app
+            .now
+            .track
+            .as_ref()
+            .is_some_and(|now| now.key == title_key);
         put(
             buf,
             row.x + 5,
             y,
             &title,
-            color(if selected { pal.text } else { pal.muted }),
+            super::title_color(pal, playing_now, selected),
             None,
         );
         if artist_w > 4 {
@@ -334,6 +384,72 @@ fn draw_queue(app: &mut App, buf: &mut Buffer, rect: Rect, pal: &Palette) {
             Alignment::Left,
         );
     }
+    if let Some(block) = default_rect {
+        draw_default_queue(app, buf, block, &default_indices, pal);
+    }
+}
+
+/// Cola por defecto: lo que sonaría a continuación con la cola del usuario
+/// vacía (la lista, el álbum o la búsqueda desde la que se empezó a sonar).
+///
+/// Va bajo una línea divisoria discontinua y en tono apagado: es una cola
+/// implícita, no lo que el usuario ha encolado a mano. Se puede pinchar para
+/// saltar a esa pista.
+fn draw_default_queue(
+    app: &mut App,
+    buf: &mut Buffer,
+    rect: Rect,
+    indices: &[usize],
+    pal: &Palette,
+) {
+    if rect.height < 2 || indices.is_empty() {
+        return;
+    }
+    let label = if app.context_label.is_empty() {
+        "por defecto".to_string()
+    } else {
+        format!("por defecto · {}", app.context_label)
+    };
+    section_rule(buf, Rect::new(rect.x, rect.y, rect.width, 1), &label, pal);
+    let rows = rect.height.saturating_sub(1) as usize;
+    for (slot, index) in indices.iter().take(rows).enumerate() {
+        let Some(entry) = app.play_context.get(*index) else {
+            continue;
+        };
+        let y = rect.y + 1 + slot as u16;
+        let row = Rect::new(rect.x, y, rect.width, 1);
+        if app.hover == Some(Action::ContextRow(*index)) {
+            fill(buf, row, mix(pal.surface, pal.primary, 0.10));
+        }
+        // Sin número: la numeración es de la cola del usuario. El punto y el
+        // tono apagado dicen que esto viene solo.
+        put(buf, rect.x, y, "·", color(pal.dim), None);
+        let mut title = entry.track.title.clone();
+        truncate_chars(&mut title, rect.width.saturating_sub(3) as usize);
+        put(
+            buf,
+            rect.x + 2,
+            y,
+            &title,
+            color(mix(pal.text, pal.dim, 0.42)),
+            None,
+        );
+        app.hit.add(row, Action::ContextRow(*index));
+    }
+}
+
+/// Línea divisoria con etiqueta. Discontinua a propósito: separa lo que ha
+/// encolado el usuario de lo que va por defecto sin parecer otro panel.
+fn section_rule(buf: &mut Buffer, rect: Rect, label: &str, pal: &Palette) {
+    let room = rect.width as usize;
+    if room < 8 {
+        return;
+    }
+    let rule = "┄".repeat(room);
+    put(buf, rect.x, rect.y, &rule, color(pal.dim), None);
+    let mut text = format!(" {label} ");
+    truncate_chars(&mut text, room.saturating_sub(6));
+    put(buf, rect.x + 2, rect.y, &text, color(pal.secondary), None);
 }
 
 /// Panel de amigos/presencia. Sustituye al viejo bloque de "sesión": la
@@ -706,9 +822,10 @@ pub(super) fn blit_viz(
     );
 }
 
-/// Copia el canvas del visualizador usando el fondo propio del efecto: las
-/// celdas que el efecto deja en blanco llevan el gradiente de la paleta, así
-/// que a pantalla completa no se ve el mosaico detrás de los glifos.
+/// Copia el canvas del visualizador usando el fondo propio del efecto: cada
+/// celda lleva el color del canvas también en el fondo, así que a pantalla
+/// completa (y en zen, sin `background()` detrás) no queda ni un hueco con el
+/// fondo del frame anterior.
 pub(super) fn blit_viz_cover(
     app: &App,
     buf: &mut Buffer,
@@ -717,16 +834,7 @@ pub(super) fn blit_viz_cover(
     bg_amount: f32,
     scale: u16,
 ) {
-    blit_layer_impl(
-        &app.viz.output,
-        buf,
-        dst,
-        src_y0,
-        1.0,
-        bg_amount,
-        scale,
-        true,
-    );
+    blit_layer_impl(&app.viz.output, buf, dst, src_y0, 1.0, bg_amount, scale);
 }
 
 /// Copia una capa ya renderizada. La usa el fondo ambiental (que vive en un
@@ -740,7 +848,7 @@ pub(super) fn blit_layer(
     bg_amount: f32,
     scale: u16,
 ) {
-    blit_layer_impl(layer, buf, dst, src_y0, fg_amount, bg_amount, scale, false);
+    blit_layer_impl(layer, buf, dst, src_y0, fg_amount, bg_amount, scale);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -752,7 +860,6 @@ fn blit_layer_impl(
     fg_amount: f32,
     bg_amount: f32,
     scale: u16,
-    cover_bg: bool,
 ) {
     if layer.w == 0 || layer.h == 0 {
         return;
@@ -786,10 +893,11 @@ fn blit_layer_impl(
                 _ => (11, 11, 16),
             };
             let fg = mix(under, src.fg, (src.alpha * fg_amount).clamp(0.0, 1.0));
-            // En modo `cover_bg` solo las celdas vacías pintan fondo: son el
-            // gradiente del efecto. Los glifos conservan el fondo de debajo
-            // para no crear un halo de color alrededor de cada trazo.
-            let paint_bg = bg_amount > 0.001 && (!cover_bg || src.ch == ' ');
+            // El fondo se pinta también bajo los glifos: si solo se pintara en
+            // las celdas vacías, cada trazo arrastraría el fondo del frame
+            // anterior y el efecto se vería con halos (en zen, sin
+            // `background()` detrás, todavía más).
+            let paint_bg = bg_amount > 0.001;
             let bg = if paint_bg {
                 mix(under, src.fg, (src.alpha * bg_amount).clamp(0.0, 1.0))
             } else {

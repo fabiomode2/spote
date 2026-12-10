@@ -5,9 +5,25 @@ use super::*;
 pub fn join_artist_credit(artists: &[String], fallback: &str) -> String {
     if artists.is_empty() {
         fallback.to_string()
+    } else if keeps_more_names(fallback, artists) {
+        fallback.trim().to_string()
     } else {
         artists.join(", ")
     }
+}
+
+/// El crédito de la pista (`artist`) se escribió con la lista completa que dio
+/// el catálogo; `artists_json` viene de un backfill que a veces encuentra otra
+/// versión de la canción con menos artistas. Si el crédito empieza por la lista
+/// y sigue con más nombres, se enseña el crédito para no perder features.
+fn keeps_more_names(credit: &str, artists: &[String]) -> bool {
+    let credit = credit.trim();
+    if credit.is_empty() {
+        return false;
+    }
+    let listed = artists.join(", ");
+    credit.chars().count() > listed.chars().count()
+        && spote_core::util::normalize(credit).starts_with(&spote_core::util::normalize(&listed))
 }
 
 pub fn row_artist_credit(row: &TrackRow) -> String {
@@ -51,11 +67,25 @@ impl App {
 
     pub fn poll_artist_backfill(&mut self) {
         while let Some(event) = self.artist_backfill.try_recv() {
-            let artists = if event.artists.is_empty() {
+            let mut artists = if event.artists.is_empty() {
                 event.fallback
             } else {
                 event.artists
             };
+            // El backfill busca por texto y puede dar con una versión de la
+            // canción con menos artistas que la que ya había (un single, otra
+            // edición). Nunca se cambia una lista más completa por una más
+            // corta: se perdían features.
+            let stored = self
+                .lib
+                .track_by_key(&event.key)
+                .ok()
+                .flatten()
+                .map(|row| row.artists)
+                .unwrap_or_default();
+            if artists.len() < stored.len() {
+                artists = stored;
+            }
             if !artists.is_empty() || event.error.is_some() {
                 let _ = self.lib.update_artists(&event.key, &artists, event.version);
                 if let Some(primary) = artists.first() {
@@ -106,5 +136,44 @@ impl App {
                 .map(|track| track.artist.clone())
                 .unwrap_or_default()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn credit_keeps_the_artists_the_backfill_lost() {
+        // El backfill encontró un single con un solo artista; el crédito de la
+        // pista tenía los tres.
+        let artists = names(&["Kali Uchis"]);
+        assert_eq!(
+            join_artist_credit(&artists, "Kali Uchis, Tyler, The Creator, Bootsy Collins"),
+            "Kali Uchis, Tyler, The Creator, Bootsy Collins"
+        );
+    }
+
+    #[test]
+    fn structured_list_wins_when_the_credit_is_poorer() {
+        // Crédito de un solo nombre pero la lista trae los features: manda la
+        // lista.
+        let artists = names(&["Quevedo", "Linton"]);
+        assert_eq!(join_artist_credit(&artists, "Quevedo"), "Quevedo, Linton");
+    }
+
+    #[test]
+    fn a_name_with_commas_is_not_split() {
+        // «Tyler, The Creator» lleva coma en el nombre: el crédito completo se
+        // respeta tal cual.
+        let artists = names(&["Tyler, The Creator"]);
+        assert_eq!(
+            join_artist_credit(&artists, "Tyler, The Creator"),
+            "Tyler, The Creator"
+        );
     }
 }

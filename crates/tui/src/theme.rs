@@ -102,6 +102,16 @@ impl FxClock {
         self.last = now;
         Some(elapsed.clamp(0.0, 0.1))
     }
+
+    /// `dt` real desde el último frame, sin esperar al intervalo. Lo usa el
+    /// canvas que tiene que ir al mismo ritmo que el bucle de la UI: con dos
+    /// relojes a la misma frecuencia, la tolerancia de `due` repetía el canvas
+    /// anterior uno de cada varios frames y el movimiento daba un tirón.
+    pub fn sync(&mut self, now: Instant) -> f32 {
+        let dt = now.saturating_duration_since(self.last).as_secs_f32();
+        self.last = now;
+        dt.clamp(0.0, 0.1)
+    }
 }
 
 /// Degradado de paleta al cambiar de canción. La duración la manda la config;

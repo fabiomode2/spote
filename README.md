@@ -8,13 +8,29 @@ de `mpv` para reproducir, `yt-dlp` para bajar y SQLite para la biblioteca.
 
 ## Instalar
 
+Linux x86_64 (Debian 12/13, Ubuntu 22.04+): el binario ya compilado de la
+última release.
+
 ```bash
-git clone https://github.com/fabiomode2/spote && cd spote
-./scripts/install.sh
+mkdir -p ~/.local/bin
+curl -fsSL -o ~/.local/bin/spote \
+  https://github.com/fabiomode2/spote/releases/latest/download/spote-x86_64-unknown-linux-gnu
+chmod +x ~/.local/bin/spote
 spote
 ```
 
-Hacen falta Rust 1.82+ para la TUI (1.85+ si compilas `spote-mini`), `mpv`, `ffmpeg` y `yt-dlp` en el `PATH`.
+Necesitas `mpv`, `ffmpeg` y `yt-dlp` en el `PATH`. Si quieres las letras con
+timings (ASR local) y `spoted` (servidor social), el instalador deja todo
+listo sin compilar:
+
+```bash
+git clone https://github.com/fabiomode2/spote && cd spote
+./scripts/install.sh --prebuilt   # baja el binario de la release + venv de ASR
+```
+
+Compilar desde el código sigue siendo `./scripts/install.sh` (Rust 1.82+ para
+la TUI, 1.85+ para `spote-mini`).
+
 En Kitty, WezTerm, Ghostty y Konsole reciente las portadas y fotos de artista
 se dibujan como imágenes reales; en el resto hay fallback half-block.
 `SPOTE_IMAGES=off` fuerza el fallback y `SPOTE_IMAGES=kitty` lo activa a mano. El instalador
@@ -22,12 +38,17 @@ deja los binarios en `~/.local/bin`, crea el venv con `faster-whisper` y copia
 los scripts. Las letras no necesitan nada más: LRCLIB, Genius, captions de
 YouTube y ASR van dentro.
 
-Para actualizar: `./scripts/update.sh`, o desde el aviso de versión que sale en
-la propia TUI.
+Para actualizar: la TUI avisa cuando hay una release nueva y **se descarga el
+binario ya compilado** (segundos, sin compilar nada). GitHub compila cada tag
+`v*` en `.github/workflows/tui-release.yml`; a mano, `./scripts/update.sh
+--prebuilt`.
 
 ## Qué hace
 
 - **Arte**: portada en half-block, dither, braille o imagen real en Kitty. La
+  portada oficial del catálogo manda: la miniatura que deja `yt-dlp` junto al
+  audio no la sobrescribe, y `B` abre una búsqueda manual de portada (lista de
+  ediciones con vista previa; la elegida se guarda junto a los medios). La
   paleta del tema sale de la carátula.
 - **Visuales**: catálogo `clean`, `aurora`, `bloom`, `inferno`, `crt`, `lcd`,
   `rack`, `braille` y `stage`. La rotación de `v` se elige en `e` (por defecto
@@ -67,8 +88,15 @@ la propia TUI.
   (`(_8(|)`) conservan su núcleo para no confundirlos con homónimos. `I` importa
   playlists y álbumes.
 - **Cola y listas**: encolar, reordenar, descargar, favoritas y playlists
-  locales. `z` alterna tarjetas con portada y lista compacta. `/` en la
-  biblioteca abre un filtro inline por título, artista o álbum.
+  locales. El panel de la cola enseña también la **cola por defecto** —lo que
+  seguiría sonando desde la lista, álbum o búsqueda donde empezaste— bajo una
+  línea divisoria y en tono apagado, para no confundirla con lo que has
+  encolado tú; `siguiente` con la cola vacía sigue tirando de ahí y da la
+  vuelta al llegar al final. `z` alterna tarjetas con portada y lista compacta.
+  `/` en la
+  biblioteca abre un filtro inline por título, artista o álbum. La rueda del
+  ratón y los gestos del touchpad desplazan el panel que queda debajo del
+  cursor (cola, listas, transporte), no el que tenga el foco.
 - **Discos guardados**: pestaña `discos` con portadas, orden por artista y
   buscador (`/`); `z` alterna tarjetas y lista compacta. Abrir un disco lo
   apila en el historial.
@@ -167,14 +195,13 @@ token = ""             # se rellena tras el login
 [ui]
 art_mode = "default"   # default | half | pixel | braille | off
 viz = "clean"          # clean | aurora | bloom | inferno | crt | lcd | rack | braille | stage
-fps = 60               # frames de la UI (20-60)
-fx_fps = 60            # ritmo de los efectos; el canvas a pantalla completa va a este ritmo
+fps = 60               # frames de la UI (20-240)
+fx_fps = 60            # ritmo de los efectos (5-120); el canvas va a este ritmo
 tunebat = true         # BPM/tonalidad de la pista en el panel de amigos (API no oficial)
 
 panel_opacity = 72     # 55-100; transparencia real de paneles
 chrome_opacity = 40    # 0-100; barra superior y navegación
 bottom_opacity = 92    # 0-100; transporte, nowbar y hint (sólido por defecto)
-zen_viz_pct = 55       # altura del efecto en zen (30-100)
 panel_border = "line"  # line | color | none
 border_opacity = 70    # 0-100, independiente del relleno
 nav_position = "auto"  # auto | side | top | both

@@ -11,6 +11,30 @@ impl App {
             && y < rect.y + rect.height
     }
 
+    /// Rueda del ratón y gestos del touchpad.
+    ///
+    /// Desplaza la lista que está debajo del cursor y le da el foco: antes
+    /// movía siempre la lista del panel enfocado (o el volumen, en «ahora»), así
+    /// que pasar la rueda por encima de la cola no hacía nada visible.
+    fn wheel_scroll(&mut self, x: u16, y: u16, delta: i32) {
+        let pane = pane_at(&self.last_layout, x, y);
+        match pane {
+            Pane::Side => {
+                self.focus = Pane::Side;
+                self.move_queue_selection(delta);
+            }
+            Pane::Transport => {
+                self.focus = Pane::Transport;
+                let step = if delta > 0 { 0.03 } else { -0.03 };
+                self.set_volume(self.now.volume - step);
+            }
+            Pane::Nav | Pane::Center => {
+                self.focus = pane;
+                self.move_selection(delta);
+            }
+        }
+    }
+
     fn point_in_detail_albums(&self, x: u16, y: u16) -> bool {
         let rect = self.detail_albums_area;
         rect.width > 0
@@ -66,7 +90,7 @@ impl App {
                 } else if self.hover == Some(Action::VolumeTrack) {
                     self.set_volume(self.now.volume - 0.03);
                 } else {
-                    self.move_selection(1);
+                    self.wheel_scroll(mouse.column, mouse.row, 1);
                 }
             }
             MouseEventKind::ScrollUp => {
@@ -93,7 +117,7 @@ impl App {
                 } else if self.hover == Some(Action::VolumeTrack) {
                     self.set_volume(self.now.volume + 0.03);
                 } else {
-                    self.move_selection(-1);
+                    self.wheel_scroll(mouse.column, mouse.row, -1);
                 }
             }
             MouseEventKind::Down(MouseButton::Right) => {
@@ -503,6 +527,7 @@ impl App {
                 self.queue_selected = index.min(self.queue_len().saturating_sub(1));
                 self.focus = Pane::Side;
             }
+            Action::ContextRow(index) => self.play_context_entry(index),
             Action::QueueRemove(index) => {
                 self.queue_selected = index.min(self.queue_len().saturating_sub(1));
                 self.remove_queue_selected();
@@ -640,5 +665,55 @@ impl App {
                 self.should_quit = true;
             }
         }
+    }
+}
+
+/// Panel que hay bajo el cursor, según el último layout dibujado. Lo que queda
+/// fuera de los laterales y del transporte es el centro.
+fn pane_at(layout: &crate::ui::Layout, x: u16, y: u16) -> Pane {
+    let inside = |rect: Rect| {
+        rect.width > 0
+            && rect.height > 0
+            && x >= rect.x
+            && x < rect.x + rect.width
+            && y >= rect.y
+            && y < rect.y + rect.height
+    };
+    if inside(layout.nav) {
+        Pane::Nav
+    } else if inside(layout.transport) {
+        Pane::Transport
+    } else if inside(layout.side) {
+        Pane::Side
+    } else {
+        Pane::Center
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn layout() -> crate::ui::Layout {
+        crate::ui::Layout {
+            full: Rect::new(0, 0, 120, 40),
+            nav: Rect::new(0, 1, 20, 38),
+            main: Rect::new(20, 1, 100, 34),
+            center: Rect::new(20, 1, 60, 30),
+            side: Rect::new(80, 1, 40, 30),
+            transport: Rect::new(20, 35, 100, 4),
+            ..crate::ui::Layout::default()
+        }
+    }
+
+    #[test]
+    fn wheel_targets_the_pane_under_the_cursor() {
+        let l = layout();
+        assert_eq!(pane_at(&l, 2, 10), Pane::Nav);
+        assert_eq!(pane_at(&l, 90, 10), Pane::Side);
+        assert_eq!(pane_at(&l, 40, 10), Pane::Center);
+        assert_eq!(pane_at(&l, 40, 36), Pane::Transport);
+        // Fuera de todo (una fila que no es de nadie) cae en el centro.
+        assert_eq!(pane_at(&l, 0, 0), Pane::Center);
     }
 }

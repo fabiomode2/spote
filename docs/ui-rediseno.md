@@ -59,16 +59,23 @@ la propia TUI.
   interfaz, incluidos el chrome, el transporte y la franja de efectos. Modo
   `half` con paleta por defecto (`plain`, `dither` y `braille` también),
   opacidad propia, movimiento en deriva, filas, columnas, diagonal o auto
-  reactivo (calma/build/drop) y saltos al bombo. Los paneles tienen
-  transparencia real y borde configurable (línea o color reactivo); ambos ajustables.
+  reactivo (calma/build/drop). El bombo enciende el fondo (opacidad, tinte y
+  un empuje de una o dos celdas que crece hacia los bordes), la caja
+  contramarcha filas alternas y el charles hace lo propio por columnas. Los
+  paneles tienen transparencia real y borde configurable (línea o color
+  reactivo); ambos ajustables.
 - **Búsqueda y reproducción**: Spotify y Deezer como catálogo, sin cuenta. El
   audio sale de `yt-dlp`. Si una pista no está descargada, se resuelve una URL
   y suena al momento mientras se guarda la copia local. Los títulos simbólicos
   (`(_8(|)`) conservan su núcleo para no confundirlos con homónimos. `I` importa
   playlists y álbumes.
 - **Cola y listas**: encolar, reordenar, descargar, favoritas y playlists
-  locales. `z` alterna tarjetas con portada y lista compacta. `/` en la
-  biblioteca abre un filtro inline por título, artista o álbum.
+  locales. El panel de la cola muestra, bajo una línea divisoria discontinua,
+  la **cola por defecto** que sale del contexto (lista, álbum o búsqueda desde
+  la que empezaste a sonar); `siguiente` con la cola vacía sigue tirando de
+  ahí y da la vuelta al llegar al final. `z` alterna tarjetas con portada y
+  lista compacta. `/` en la biblioteca abre un filtro inline por título,
+  artista o álbum.
 - **Discos guardados**: pestaña `discos` con portadas, orden por artista y
   buscador (`/`); `z` alterna tarjetas y lista compacta. Abrir un disco lo
   apila en el historial.
@@ -152,13 +159,12 @@ token = ""             # se rellena tras el login
 [ui]
 art_mode = "default"   # default | half | pixel | braille | off
 viz = "clean"          # clean | aurora | bloom | inferno | crt | lcd | rack | braille | stage
-fps = 60               # frames de la UI (20-60)
-fx_fps = 60            # ritmo de los efectos; el canvas a pantalla completa va a este ritmo
+fps = 60               # frames de la UI (20-240)
+fx_fps = 60            # ritmo de los efectos (5-120); el canvas va a este ritmo
 
 panel_opacity = 72     # 55-100; transparencia real de paneles
 chrome_opacity = 40    # 0-100; barra superior y navegación
 bottom_opacity = 92    # 0-100; transporte, nowbar y hint (sólido por defecto)
-zen_viz_pct = 55       # altura del efecto en zen (30-100)
 panel_border = "line"  # line | color | none
 border_opacity = 70    # 0-100, independiente del relleno
 nav_position = "auto"  # auto | side | top | both

@@ -626,6 +626,134 @@ pub(super) fn overlay_frame(
     rect
 }
 
+/// Búsqueda manual de portada: consulta, candidatas y vista previa.
+pub(super) fn draw_cover_search(app: &mut App, buf: &mut Buffer, layout: &Layout, pal: &Palette) {
+    let Some(state) = app.cover_search.clone() else {
+        return;
+    };
+    let scrim = app.cfg.ui.overlay_scrim.clamp(0, 95) as f32 / 100.0;
+    fill_soft(buf, layout.full, pal.bg_deep, scrim, pal.bg_deep);
+    app.hit.clear();
+    let rect = overlay_frame(layout, pal, buf, 82, 20, "buscar portada");
+    let inner = inset(rect, 3, 2);
+    // Consulta.
+    let query_rect = Rect::new(inner.x, inner.y, inner.width, 1);
+    fill(buf, query_rect, mix(pal.surface, pal.primary, 0.10));
+    put(buf, query_rect.x + 1, inner.y, "⌕", color(pal.primary), None);
+    let mut query = state.query.clone();
+    truncate_chars(&mut query, inner.width.saturating_sub(6) as usize);
+    put(buf, query_rect.x + 3, inner.y, &query, color(pal.text), None);
+    let cursor_x = (query_rect.x + 3 + query.chars().count() as u16)
+        .min(query_rect.x + query_rect.width.saturating_sub(1));
+    put(buf, cursor_x, inner.y, "▏", color(pal.primary), None);
+    // Estado de la búsqueda.
+    if !state.status.is_empty() && inner.width > 24 {
+        text_at(
+            buf,
+            Rect::new(inner.x, inner.y + 1, inner.width, 1),
+            state.status.clone(),
+            Style::new().fg(color(if state.loading || state.applying {
+                pal.warn
+            } else {
+                pal.dim
+            })),
+            Alignment::Left,
+        );
+    }
+
+    let body_y = inner.y + 2;
+    let footer_y = inner.y + inner.height.saturating_sub(1);
+    let body_h = footer_y.saturating_sub(body_y);
+    let preview_w = if inner.width >= 56 && body_h >= 8 {
+        (inner.width / 3).clamp(16, 30)
+    } else {
+        0
+    };
+    let list_w = inner.width.saturating_sub(preview_w + u16::from(preview_w > 0) * 2);
+
+    if state.results.is_empty() {
+        text_at(
+            buf,
+            Rect::new(inner.x, body_y, inner.width, 1),
+            if state.loading {
+                "buscando…".to_string()
+            } else {
+                "sin candidatas · escribe «canción artista» y pulsa intro".to_string()
+            },
+            Style::new().fg(color(pal.muted)),
+            Alignment::Left,
+        );
+    }
+    let rows = body_h.min(state.results.len() as u16) as usize;
+    let start = crate::ui::lists::keep_visible(0, state.selected, rows.max(1), state.results.len());
+    for (offset, candidate) in state.results.iter().skip(start).take(rows).enumerate() {
+        let index = start + offset;
+        let y = body_y + offset as u16;
+        let row = Rect::new(inner.x, y, list_w, 1);
+        let selected = index == state.selected;
+        if selected {
+            fill(buf, row, mix(pal.surface, pal.primary, 0.22));
+            put(buf, row.x, y, "▍", color(pal.primary), None);
+        }
+        let mut label = if candidate.album.is_empty() {
+            candidate.title.clone()
+        } else {
+            candidate.album.clone()
+        };
+        if !candidate.artist.is_empty() {
+            label.push_str("  ·  ");
+            label.push_str(&candidate.artist);
+        }
+        truncate_chars(&mut label, list_w.saturating_sub(3) as usize);
+        put(
+            buf,
+            row.x + 2,
+            y,
+            &label,
+            color(if selected { pal.text } else { pal.muted }),
+            None,
+        );
+    }
+
+    if preview_w > 0 {
+        if let Some(candidate) = state.results.get(state.selected) {
+            let preview = Rect::new(
+                inner.x + inner.width - preview_w,
+                body_y,
+                preview_w,
+                (preview_w / 2).min(body_h.max(2)),
+            );
+            let key = crate::fetch::cover_preview_key(&candidate.url);
+            if app.thumb_for(&key, preview.width, preview.height).is_none() {
+                app.art_worker.request(crate::fetch::ArtRequest {
+                    key: key.clone(),
+                    url: Some(candidate.url.clone()),
+                    local: None,
+                    prefer_url: true,
+                    w: preview.width,
+                    h: preview.height,
+                    mode: spote_core::artwork::ArtMode::Plain,
+                    kind: crate::fetch::ArtKind::Thumb,
+                });
+            }
+            if let Some(art) = app.thumb_any(&key).cloned() {
+                blit_art(buf, preview, &art, true, pal);
+            } else {
+                fill(buf, preview, mix(pal.surface, pal.bg_deep, 0.5));
+            }
+        }
+    }
+
+    put(
+        buf,
+        inner.x,
+        footer_y,
+        "↑↓ elegir · intro aplicar · esc cerrar",
+        color(pal.dim),
+        None,
+    );
+}
+
 pub(super) fn draw_help(app: &mut App, buf: &mut Buffer, layout: &Layout, pal: &Palette) {
     let width = layout.full.width.saturating_sub(8).min(104);
     let height = layout.full.height.saturating_sub(4).min(44);
@@ -1531,7 +1659,11 @@ pub(super) fn draw_album_page(app: &mut App, buf: &mut Buffer, layout: &Layout, 
 fn draw_update(app: &mut App, buf: &mut Buffer, layout: &Layout, pal: &Palette) {
     let rect = overlay_frame(layout, pal, buf, 68, 12, "actualización");
     let inner = inset(rect, 3, 2);
-    let local = crate::version::LOCAL_SHA;
+    let local = crate::version::local_label();
+    let download = app
+        .update_info
+        .as_ref()
+        .is_some_and(|info| info.is_download());
     let latest = app
         .update_info
         .as_ref()
@@ -1576,10 +1708,15 @@ fn draw_update(app: &mut App, buf: &mut Buffer, layout: &Layout, pal: &Palette) 
             .unwrap_or(0);
         let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧"];
         let spin = frames[(app.viz.time * 10.0) as usize % frames.len()];
+        let stage = if download {
+            "descargando el binario nuevo"
+        } else {
+            "descargando, compilando e instalando"
+        };
         text_at(
             buf,
             Rect::new(inner.x, inner.y + 5, inner.width, 1),
-            format!("{spin} descargando, compilando e instalando… {secs}s"),
+            format!("{spin} {stage}… {secs}s"),
             Style::new().fg(color(pal.warn)),
             Alignment::Left,
         );
@@ -1613,5 +1750,57 @@ fn draw_update(app: &mut App, buf: &mut Buffer, layout: &Layout, pal: &Palette) 
             Style::new().fg(color(pal.primary)),
             Alignment::Left,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    use super::*;
+
+    /// Dibuja un frame entero con el App real (HOME temporal) y devuelve el
+    /// texto de la pantalla.
+    fn frame(app: &mut App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|f| {
+                let area = f.area();
+                let buffer = f.buffer_mut();
+                draw(app, buffer, area);
+            })
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn cover_search_draws_over_the_shell() {
+        // Turno sobre SPOTE_HOME: los demás tests construyen sus App igual.
+        let _lock = crate::test_support::home_lock();
+        // HOME temporal: App::new abre la base de datos y crea carpetas.
+        let home = std::env::temp_dir().join(format!("spote-cover-test-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("SPOTE_HOME", &home);
+        // Los workers crean clientes HTTP y sin proveedor de cripto panican.
+        spote_core::crypto::install();
+        let mut cfg = spote_core::config::Config::default();
+        cfg.server.url.clear();
+        let mut app = App::new(cfg).unwrap();
+        app.cover_search = Some(crate::app::cover_search::CoverSearchState {
+            query: "cancion artista".into(),
+            status: "3 portadas".into(),
+            ..crate::app::cover_search::CoverSearchState::default()
+        });
+        let text = frame(&mut app).to_lowercase();
+        assert!(text.contains("buscar portada"), "sin modal de portada");
+        assert!(text.contains("cancion artista"), "sin la consulta");
+        assert!(text.contains("intro aplicar"), "sin el pie del modal");
     }
 }

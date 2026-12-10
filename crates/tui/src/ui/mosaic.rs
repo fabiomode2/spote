@@ -72,10 +72,20 @@ pub(super) fn draw(app: &mut App, buf: &mut Buffer, area: Rect, pal: &Palette) {
         app.mosaic_beat_hit = false;
         app.mosaic_beat_env = 0.0;
     }
-    // Sin desplazamiento de celdas en el beat: era lo que se sentía como
-    // terremoto. El golpe se nota en un pulso de brillo muy leve.
-    let jump_x = 0.0;
-    let jump_y = 0.0;
+    // El pulso del bombo se calculaba y no lo leía nadie: el mosaico se movía
+    // igual con la canción en silencio. Ahora el golpe se ve en tres capas que
+    // se suman: brillo/opacidad y color (el fondo se enciende), empuje de una
+    // o dos celdas que crece hacia los bordes (ola desde el centro) y
+    // contramarcha por filas con la caja.
+    let beat = app.mosaic_beat_env;
+    let snare = if fx.mosaic_beat { app.audio.snare_pulse } else { 0.0 };
+    let hat = if fx.mosaic_beat { app.audio.hat_pulse } else { 0.0 };
+    // Los desplazamientos se miden en celdas y se pasan a fracción de baldosa
+    // con el tamaño real: en fracción fija, una baldosa ancha movía la imagen
+    // tres columnas de golpe.
+    let shove_cells = beat;
+    let snare_cells = snare * 0.7;
+    let hat_cells = hat * 0.45;
 
     let tile_h = match fx.mosaic_tile.as_str() {
         "small" => clip.height as f32 / 6.0,
@@ -87,14 +97,17 @@ pub(super) fn draw(app: &mut App, buf: &mut Buffer, area: Rect, pal: &Palette) {
 
     let cx = clip.x as f32 + clip.width as f32 / 2.0;
     let cy = clip.y as f32 + clip.height as f32 / 2.0;
+    let half_h = (clip.height as f32 / 2.0).max(1.0);
     let angle = if motion == "rotate" {
         0.02 + t * 0.05
     } else {
         0.0
     };
     let (sin, cos) = angle.sin_cos();
-    let alpha = opacity;
-    let tint = 0.18;
+    // Opacidad y tinte suben con el golpe: el fondo se enciende a tempo aunque
+    // el ajuste de opacidad esté bajo. El techo evita que tape la interfaz.
+    let alpha = (opacity * (1.0 + beat * 0.55)).clamp(0.05, 0.62);
+    let tint = 0.18 + beat * 0.22;
     let width = area_buf.width as usize;
     let tinted_primary = pal.primary;
 
@@ -147,8 +160,13 @@ pub(super) fn draw(app: &mut App, buf: &mut Buffer, area: Rect, pal: &Palette) {
                     v += t * 0.13;
                 }
             }
-            u += jump_x / tile_w;
-            v += jump_y / tile_h;
+            // Empuje del bombo: nulo en el centro y creciente hacia los
+            // bordes (>1 celda arriba y abajo, menos de una en el centro), así
+            // el golpe se lee como una ola y no como un salto.
+            let edge = ((gy - cy).abs() / half_h).clamp(0.0, 1.0);
+            u += shove_cells * (0.35 + edge * 1.4) / tile_w;
+            u += snare_cells / tile_w * if row.rem_euclid(2) == 0 { 1.0 } else { -1.0 };
+            v += hat_cells / tile_h * if column.rem_euclid(2) == 0 { 1.0 } else { -1.0 };
             let sx = ((u.rem_euclid(1.0)) * art.w as f32) as u16;
             let sy = ((v.rem_euclid(1.0)) * art.h as f32) as u16;
             let Some(src) = art.cell(
@@ -173,8 +191,12 @@ pub(super) fn draw(app: &mut App, buf: &mut Buffer, area: Rect, pal: &Palette) {
             } else {
                 (src.ch, mix(src.fg, tinted_primary, tint), under)
             };
-            let fg = mix(under, fg, alpha);
-            let bg = mix(under, bg, alpha);
+            // Además de la opacidad, el color se levanta en el golpe: es lo
+            // que hace que el pulso se lea como un destello y no como un
+            // cambio de transparencia.
+            let lift = 1.0 + beat * 0.18;
+            let fg = mix(under, scale(fg, lift), alpha);
+            let bg = mix(under, scale(bg, lift), alpha);
             let mut glyph = [0u8; 4];
             cell.set_symbol(ch.encode_utf8(&mut glyph));
             cell.set_fg(color(fg));

@@ -40,6 +40,7 @@ pub fn help_sections() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)>
                 ("G", "letras inventadas: captions/ASR on/off"),
                 ("⟳", "buscar otra letra y borrar la caché"),
                 ("b / ⌕", "búsqueda manual con candidatos y vista previa"),
+                ("B", "buscar portada a mano (candidatas con vista previa)"),
                 ("M", "siguiente modo de arte"),
                 ("P", "menú de paletas de la portada"),
                 ("r", "rotación automática del arte"),
@@ -467,6 +468,10 @@ impl App {
                     Hint {
                         key: "M",
                         label: "arte",
+                    },
+                    Hint {
+                        key: "B",
+                        label: "portada",
                     },
                     Hint {
                         key: "T",

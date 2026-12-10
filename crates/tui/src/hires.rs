@@ -16,6 +16,8 @@ use spote_core::artwork::ArtMode;
 struct ThumbImage {
     id: u32,
     image_key: String,
+    /// Tamaño en píxeles del PNG: hace falta para recortarlo al recolocarlo.
+    size: (u32, u32),
     rect: Rect,
     fingerprint: u64,
 }
@@ -153,6 +155,31 @@ fn delete(out: &mut impl Write, id: u32) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Recorte del origen (en píxeles) que llena el hueco sin deformar la imagen.
+///
+/// El terminal escala el rectángulo de origen (`x,y,w,h`) a las celdas que se
+/// le pidan (`c,r`). Si se manda la imagen entera, la estira al aspecto del
+/// hueco: una carátula vertical salía «delgada». Se recorta el centro al
+/// aspecto de la caja (`object-fit: cover`), igual que el resto de modos de
+/// portada. La caja se mide en celdas 1:2 (ancho:alto), la misma suposición que
+/// hace el layout al reservar el hueco.
+fn fit_cover(size: (u32, u32), cols: u16, rows: u16) -> (u32, u32, u32, u32) {
+    let (w, h) = (size.0.max(1), size.1.max(1));
+    let box_w = f64::from(cols.max(1));
+    let box_h = f64::from(rows.max(1)) * 2.0;
+    let box_ratio = box_w / box_h;
+    let ratio = f64::from(w) / f64::from(h);
+    if ratio > box_ratio {
+        // Más ancha que el hueco: sobran franjas a los lados.
+        let cw = (f64::from(h) * box_ratio).round().max(1.0) as u32;
+        ((w - cw) / 2, 0, cw, h)
+    } else {
+        // Más alta que el hueco: sobran franjas arriba y abajo.
+        let ch = (f64::from(w) / box_ratio).round().max(1.0) as u32;
+        (0, (h - ch) / 2, w, ch)
+    }
+}
+
 fn transmit(
     out: &mut impl Write,
     id: u32,
@@ -164,6 +191,7 @@ fn transmit(
     let encoded = base64(png);
     let cols = rect.width.max(1);
     let rows = rect.height.max(1);
+    let (x, y, w, h) = fit_cover(size, cols, rows);
     // El cursor se coloca en la esquina y `C=1` evita que el protocolo lo mueva.
     write!(out, "\x1b[{};{}H", rect.y + 1, rect.x + 1)?;
     let mut first = true;
@@ -173,7 +201,7 @@ fn transmit(
         if first {
             write!(
                 out,
-                "\x1b_Ga=T,f=100,i={id},p=1,s={},v={},c={cols},r={rows},C=1,z={z},q=2,m={marker};",
+                "\x1b_Ga=T,f=100,i={id},p=1,s={},v={},x={x},y={y},w={w},h={h},c={cols},r={rows},C=1,z={z},q=2,m={marker};",
                 size.0, size.1
             )?;
             first = false;
@@ -190,13 +218,20 @@ fn transmit(
 /// El id de colocación `p=1` hace que el terminal mueva la colocación
 /// existente en vez de crear otra: sin él, cada recolocación dejaba un
 /// fantasma en la posición anterior.
-fn place(out: &mut impl Write, id: u32, rect: Rect, z: i32) -> std::io::Result<()> {
+fn place(
+    out: &mut impl Write,
+    id: u32,
+    size: (u32, u32),
+    rect: Rect,
+    z: i32,
+) -> std::io::Result<()> {
     let cols = rect.width.max(1);
     let rows = rect.height.max(1);
+    let (x, y, w, h) = fit_cover(size, cols, rows);
     write!(out, "\x1b[{};{}H", rect.y + 1, rect.x + 1)?;
     write!(
         out,
-        "\x1b_Ga=p,i={id},p=1,c={cols},r={rows},C=1,z={z},q=2;\x1b\\"
+        "\x1b_Ga=p,i={id},p=1,x={x},y={y},w={w},h={h},c={cols},r={rows},C=1,z={z},q=2;\x1b\\"
     )
 }
 
@@ -234,7 +269,9 @@ pub fn render(out: &mut impl Write, app: &App, state: &mut HiResState) {
             // La misma imagen sigue en la terminal (el terminal no olvida los
             // ids al redibujar texto). Si solo cambió el hueco, recolocarla es
             // mucho más barato que reenviarla.
-            if state.sent_rect != Some(rect) && place(out, state.image_id, rect, 1).is_ok() {
+            if state.sent_rect != Some(rect)
+                && place(out, state.image_id, size, rect, 1).is_ok()
+            {
                 state.sent_rect = Some(rect);
             }
         } else {
@@ -294,7 +331,7 @@ fn render_wallpaper(out: &mut impl Write, app: &App, state: &mut HiResState) {
         && state.wallpaper_hash == hash;
     if same {
         if state.wallpaper_rect != Some(rect) {
-            let _ = place(out, state.wallpaper_id, rect, -1);
+            let _ = place(out, state.wallpaper_id, app.art_png_size.unwrap_or((1, 1)), rect, -1);
             state.wallpaper_rect = Some(rect);
         }
         return;
@@ -393,7 +430,7 @@ fn render_thumbs(out: &mut impl Write, app: &App, state: &mut HiResState) {
             .position(|(_, image)| image.image_key == image_key && image.fingerprint == print)
         {
             let (_, image) = stale.swap_remove(index);
-            if place(out, image.id, rect, 1).is_ok() {
+            if place(out, image.id, image.size, rect, 1).is_ok() {
                 state
                     .thumbs
                     .insert(place_key.to_string(), ThumbImage { rect, ..image });
@@ -412,6 +449,7 @@ fn render_thumbs(out: &mut impl Write, app: &App, state: &mut HiResState) {
                 ThumbImage {
                     id,
                     image_key: image_key.to_string(),
+                    size: *size,
                     rect,
                     fingerprint: print,
                 },
@@ -430,13 +468,46 @@ mod tests {
     #[test]
     fn place_reuses_the_id_without_a_payload() {
         let mut out = Vec::new();
-        place(&mut out, 42, Rect::new(3, 2, 10, 5), 1).unwrap();
+        place(&mut out, 42, (100, 100), Rect::new(3, 2, 10, 5), 1).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.starts_with("\x1b[3;4H"), "{text:?}");
         assert!(
-            text.contains("\x1b_Ga=p,i=42,p=1,c=10,r=5,C=1,z=1,q=2;\x1b\\"),
+            text.contains("\x1b_Ga=p,i=42,p=1,x=0,y=0,w=100,h=100,c=10,r=5,C=1,z=1,q=2;\x1b\\"),
             "{text:?}"
         );
+    }
+
+    #[test]
+    fn square_cover_needs_no_crop() {
+        // Caja de 10x5 celdas = 10x10 en píxeles con celdas 1:2.
+        assert_eq!(fit_cover((100, 100), 10, 5), (0, 0, 100, 100));
+    }
+
+    #[test]
+    fn vertical_cover_is_cropped_instead_of_squeezed() {
+        // 9:16 en una caja cuadrada: se recorta el alto sobrante, centrado.
+        assert_eq!(fit_cover((720, 1280), 10, 5), (0, 280, 720, 720));
+    }
+
+    #[test]
+    fn wide_cover_is_cropped_at_the_sides() {
+        // 16:9 en una caja cuadrada: sobran franjas a los lados.
+        let (x, y, w, h) = fit_cover((1280, 720), 10, 5);
+        assert_eq!((y, h), (0, 720));
+        assert_eq!(w, 720);
+        assert_eq!(x, 280);
+    }
+
+    #[test]
+    fn crop_never_leaves_an_empty_rectangle() {
+        for (w, h) in [(1, 1000), (1000, 1), (3, 3), (1, 1)] {
+            for (cols, rows) in [(1, 1), (2, 8), (40, 3)] {
+                let (x, y, cw, ch) = fit_cover((w, h), cols, rows);
+                assert!(cw >= 1 && ch >= 1, "{w}x{h} en {cols}x{rows}");
+                assert!(x + cw <= w.max(1), "{w}x{h} en {cols}x{rows}");
+                assert!(y + ch <= h.max(1), "{w}x{h} en {cols}x{rows}");
+            }
+        }
     }
 
     #[test]

@@ -42,6 +42,26 @@ use spote_protocol::TrackRef;
 
 use crate::app::{App, ToastKind};
 
+/// Utilidades compartidas por los tests. `SPOTE_HOME` es global al proceso y
+/// varios tests construyen un `App` real: tienen que turnarse o dos Apps
+/// acaban abriendo la misma base de datos.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::{Mutex, MutexGuard};
+
+    pub static HOME_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Toma el turno aunque otro test haya envenenado el mutex al fallar.
+    pub fn home_lock() -> MutexGuard<'static, ()> {
+        HOME_LOCK.lock().unwrap_or_else(|err| err.into_inner())
+    }
+}
+
+/// Límites del ritmo de la UI (`fps`). Por debajo de 20 la interfaz se siente
+/// congelada; por encima de 240 ningún terminal repinta.
+const MIN_FPS: u32 = 20;
+const MAX_FPS: u32 = 240;
+
 #[derive(Debug, Default)]
 struct Args {
     command: Option<String>,
@@ -294,7 +314,7 @@ OPCIONES:
   --viz <preset>                   clean, aurora, bloom, inferno, crt,
                                    lcd, rack, braille, stage (franja)
   --no-viz                         arranca sin visualizador
-  --fps <n>                        límite de frames de la UI (20-60, default 60)
+  --fps <n>                        límite de frames de la UI (20-240, default 60)
 
 DATOS:
   db      {}
@@ -853,8 +873,17 @@ fn run_doctor() -> Result<()> {
 fn run_tui(args: Args) -> Result<()> {
     // Log a fichero: nunca a la terminal (rompería el render).
     init_tracing();
+    // Hitos del arranque: con `SPOTE_LOG=info` el log dice en qué paso se
+    // quedó cuando la UI no llega a pintarse.
+    let boot = Instant::now();
+    tracing::info!("boot: arrancando");
 
     let mut cfg = Config::load();
+    tracing::info!(
+        "boot: config cargada ({:?}) db={}",
+        boot.elapsed(),
+        config::db_path().display()
+    );
     spote_core::stream::configure_ytdlp_auth(
         &cfg.stream.cookies_from_browser,
         &cfg.stream.cookies_file,
@@ -872,7 +901,7 @@ fn run_tui(args: Args) -> Result<()> {
         cfg.ui.viz = viz;
     }
     if let Some(fps) = args.fps {
-        cfg.ui.fps = fps.clamp(20, 60);
+        cfg.ui.fps = fps.clamp(MIN_FPS, MAX_FPS);
     }
     if ArtMode::parse(&cfg.ui.art_mode).is_none() {
         cfg.ui.art_mode = "plain".into();
@@ -884,17 +913,21 @@ fn run_tui(args: Args) -> Result<()> {
         .context("no se pudo crear el runtime")?;
 
     let mut app = App::new(cfg.clone())?;
+    tracing::info!("boot: app creada ({:?})", boot.elapsed());
     app.start_artist_backfill();
     app.start_mpris();
+    tracing::info!("boot: backfill y mpris lanzados ({:?})", boot.elapsed());
     match runtime.block_on(app.connect_player()) {
-        Ok(()) => {}
+        Ok(()) => tracing::info!("boot: mpv conectado ({:?})", boot.elapsed()),
         Err(err) => {
+            tracing::info!("boot: mpv no disponible ({err}) a los {:?}", boot.elapsed());
             app.toast(format!("mpv no disponible: {err}"), ToastKind::Error);
         }
     }
 
     let mut stdout = std::io::stdout();
     enable_raw_mode().context("no se pudo activar el modo raw")?;
+    tracing::info!("boot: modo raw ({:?})", boot.elapsed());
     execute!(
         stdout,
         EnterAlternateScreen,
@@ -917,12 +950,14 @@ fn run_tui(args: Args) -> Result<()> {
 
     let backend = CrosstermBackend::new(std::io::stdout());
     let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
+    clear_screen(&mut terminal)?;
+    tracing::info!("boot: terminal listo ({:?})", boot.elapsed());
 
-    // Por encima de 60 fps el terminal no muestra nada nuevo y el coste por
-    // frame (buffer completo + salida) se multiplica: una TUI de música no
-    // necesita más.
-    let fps = cfg.ui.fps.clamp(20, 60) as f32;
+    // El techo lo pone el terminal: por encima de su refresco no muestra nada
+    // nuevo y el coste por frame (buffer completo + salida) se multiplica. Se
+    // admite hasta 240 para terminales de refresco alto; `fx_fps` decide a qué
+    // ritmo avanza el canvas de los efectos.
+    let fps = cfg.ui.fps.clamp(MIN_FPS, MAX_FPS) as f32;
     let frame_budget = Duration::from_secs_f32(1.0 / fps);
     let mut last = Instant::now();
     let result = event_loop(&mut terminal, &mut app, frame_budget, &mut last);
@@ -945,6 +980,7 @@ fn event_loop(
 ) -> Result<()> {
     let mut hires = hires::HiResState::default();
     let mut stdout = std::io::stdout();
+    let mut first_frame = true;
     loop {
         let now = Instant::now();
         let dt = now.duration_since(*last).as_secs_f32().min(0.1);
@@ -953,7 +989,7 @@ fn event_loop(
         app.tick(dt);
         if app.hard_clear {
             app.hard_clear = false;
-            terminal.clear()?;
+            clear_screen(terminal)?;
             hires.reset(&mut stdout);
         }
         let animating = app.animating();
@@ -961,27 +997,50 @@ fn event_loop(
         // parpadeo de ver el buffer a medio pintar. Si el terminal no soporta
         // DEC 2026, ignora las secuencias.
         let _ = execute!(stdout, BeginSynchronizedUpdate);
-        terminal.draw(|frame| {
+        let drawn = terminal.draw(|frame| {
             let area = frame.area();
             let buffer = frame.buffer_mut();
             ui::draw(app, buffer, area);
-        })?;
+        });
         hires::render(&mut stdout, app, &mut hires);
+        // Sin cerrar el bloque sincronizado el terminal se queda congelado en
+        // el último frame: se cierra siempre, aunque el dibujo haya fallado.
         let _ = execute!(stdout, EndSynchronizedUpdate);
+        drawn?;
+        if first_frame {
+            first_frame = false;
+            let pal = *app.palette.current();
+            tracing::info!(
+                "boot: primer frame pintado tab={:?} fullscreen={:?} zen={} viz={} pista={:?} png={} main={:?} text={:?} bg={:?}",
+                app.tab,
+                app.fullscreen,
+                app.zen,
+                app.show_viz,
+                app.now.track.as_ref().map(|t| t.title.clone()),
+                app.art_png.is_some(),
+                app.last_main,
+                pal.text,
+                pal.bg
+            );
+        }
         if app.should_quit {
             // Lo que el debounce dejó pendiente se escribe al salir.
             app.flush_config(true);
             return Ok(());
         }
 
-        // Con animación, al ritmo de `fps`; parado, a 10 Hz (los efectos en
-        // pausa van a ese ritmo). Antes se repintaba a 60-120 Hz siempre,
-        // incluso con la UI congelada.
+        // Con animación, al ritmo de `fps`; parado, a 10 Hz. Antes se repintaba
+        // a 60-120 Hz siempre, incluso con la UI congelada.
         let wait = if animating {
             // El reloj de efectos decide cuándo cambia el canvas; el bucle solo
             // tiene que llegar a tiempo para no perder ese frame. El tope de
             // 30 fps que había aquí hacía que V y zen fueran a tirones.
             budget.saturating_sub(last.elapsed())
+        } else if let Some(hz) = app.idle_effect_hz() {
+            // En pausa el efecto sigue avanzando: se espera a su siguiente
+            // frame en vez de dormir el sondeo de reposo, que lo dejaba a
+            // tirones.
+            Duration::from_secs_f32(1.0 / hz.max(1.0)).saturating_sub(last.elapsed())
         } else {
             IDLE_POLL
         };
@@ -1021,16 +1080,38 @@ fn init_tracing() {
         let _ = tracing_subscriber::fmt()
             .with_writer(std::sync::Mutex::new(file))
             .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_env("SPOTE_LOG")
-                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
+                // Los hitos de `spote` van a INFO por defecto: cuando la UI no
+                // llega a pintarse, el log tiene que decir dónde se quedó sin
+                // pedirle a nadie que exporte variables antes.
+                tracing_subscriber::EnvFilter::try_from_env("SPOTE_LOG").unwrap_or_else(|_| {
+                    tracing_subscriber::EnvFilter::new("warn,spote=info,spote_core=info")
+                }),
             )
             .with_ansi(false)
             .try_init();
     }
 }
 
+/// Limpia la pantalla y deja el buffer preparado para repintarlo todo.
+///
+/// No sirve `Terminal::clear`: en ratatui 0.30 pregunta la posición del cursor
+/// (`ESC[6n`) para restaurarla después, y si el terminal no contesta —o stdin no
+/// es la tty— el arranque muere con "The cursor position could not be read
+/// within a normal duration". `resize` limpia el viewport y reinicia el buffer
+/// sin preguntar nada.
+fn clear_screen(terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>) -> Result<()> {
+    let area = terminal.size()?.into();
+    terminal.resize(area)?;
+    Ok(())
+}
+
 fn restore_terminal() -> Result<()> {
     let mut stdout = std::io::stdout();
+    // Si la salida ocurre entre Begin y End de un bloque sincronizado (panic a
+    // mitad de frame, ctrl+c en el arranque), el terminal se queda mostrando el
+    // frame viejo o en blanco. Cerrar el bloque siempre y antes de salir de la
+    // pantalla alternativa deja el terminal usable.
+    let _ = execute!(stdout, EndSynchronizedUpdate);
     let _ = execute!(stdout, PopKeyboardEnhancementFlags);
     execute!(
         stdout,

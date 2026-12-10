@@ -325,14 +325,14 @@ pub(super) fn draw_library(app: &mut App, buf: &mut Buffer, layout: &Layout, pal
         }
         let mut title = row.track.title.clone();
         truncate_chars(&mut title, g.title_w as usize);
-        let title_color = if playing {
-            pal.primary
-        } else if selected {
-            pal.text
-        } else {
-            pal.muted
-        };
-        put(buf, g.text_x, y, &title, color(title_color), None);
+        put(
+            buf,
+            g.text_x,
+            y,
+            &title,
+            super::title_color(pal, playing, selected),
+            None,
+        );
         let mut artist = crate::app::credits::row_artist_credit(row);
         truncate_chars(&mut artist, g.title_w as usize);
         let artist_draw_w = artist.chars().count() as u16;
@@ -569,7 +569,7 @@ pub(super) fn draw_cards(app: &mut App, buf: &mut Buffer, inner: Rect, pal: &Pal
             text_x,
             y,
             &title,
-            color(if selected { pal.text } else { pal.muted }),
+            super::title_color(pal, playing, selected),
             None,
         );
         let mut artist = crate::app::credits::row_artist_credit(row);

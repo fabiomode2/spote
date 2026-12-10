@@ -178,13 +178,13 @@ pub struct UiCfg {
     pub viz: String,
     pub viz_enabled: bool,
     pub theme_fade_ms: u64,
-    /// Límite de frames de la UI (20-60). Por encima de 60 una TUI no gana
-    /// nada: el terminal repinta igual y el coste por frame se multiplica.
+    /// Límite de frames de la UI (20-240). Por encima del refresco del
+    /// terminal no gana nada: repinta igual y el coste por frame se multiplica.
     pub fps: u32,
-    /// Ritmo al que se regeneran los canvas de efectos (5-60). Es independiente
-    /// de `fps`: el bucle de la UI sigue corriendo, pero reutiliza el canvas
-    /// anterior hasta que toca el siguiente. Un fondo a pantalla completa a
-    /// 60 Hz es lo que pone la iGPU al 100 %.
+    /// Ritmo al que se regeneran los canvas de efectos (5-120). Es
+    /// independiente de `fps`: el bucle de la UI sigue corriendo, pero reutiliza
+    /// el canvas anterior hasta que toca el siguiente. Un fondo a pantalla
+    /// completa a 60 Hz es lo que pone la iGPU al 100 %.
     pub fx_fps: u32,
     pub show_fps: bool,
     /// Modo acompañante del cliente oficial de Spotify (MPRIS).
@@ -210,9 +210,6 @@ pub struct UiCfg {
     pub button_pad: u8,
     /// Arranca en modo zen (solo visualización, sin portada ni letra).
     pub zen: bool,
-    /// Altura del efecto en zen, en % del alto (30-100). El resto queda de
-    /// fondo/mosaico para que la animación empiece más abajo.
-    pub zen_viz_pct: u8,
     /// Número de bandas del ecualizador del header.
     /// Consulta BPM/tonalidad de la pista actual en Tunebat (API no oficial).
     pub tunebat: bool,
@@ -428,7 +425,6 @@ impl Default for UiCfg {
             bar_width_pct: 70,
             button_pad: 2,
             zen: false,
-            zen_viz_pct: 55,
             tunebat: true,
             lyrics_size: 1,
             panel_opacity: 72,

@@ -37,6 +37,7 @@ pub(crate) mod albums;
 mod artist;
 mod audio_ui;
 mod context;
+pub(crate) mod cover_search;
 pub(crate) mod credits;
 mod downloads;
 mod effects;
@@ -54,6 +55,15 @@ mod playlists;
 mod settings;
 mod social_ui;
 mod spotify;
+
+/// Techo del ritmo de los canvas de efectos (`fx_fps`). Por encima del ritmo
+/// del bucle no gana nada: el frame se reutiliza. Se admite hasta 120 para
+/// terminales de refresco alto; el coste lo paga quien lo sube.
+pub const MAX_FX_FPS: f32 = 120.0;
+
+/// Ritmo del canvas a pantalla completa con la reproducción en pausa. A 10 el
+/// movimiento se veía a saltos y en pausa no hay presupuesto que gastar.
+const PAUSED_FX_FPS: f32 = 24.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -404,6 +414,8 @@ pub enum Action {
     PlayRow(usize),
     QueueRow(usize),
     QueueRemove(usize),
+    /// Pista de la cola por defecto (el contexto): se salta a ella.
+    ContextRow(usize),
     Scroll(i32),
     Focus(Pane),
     CenterArt,
@@ -1255,6 +1267,9 @@ pub struct App {
     /// Contexto de reproducción (vista, búsqueda, álbum, artista).
     pub play_context: Vec<QueueEntry>,
     pub context_index: usize,
+    /// De dónde salió el contexto («álbum X», «lista Y», «biblioteca»). El
+    /// panel de la cola lo usa para etiquetar la cola por defecto.
+    pub context_label: String,
     pub repeat_mode: RepeatMode,
     pub shuffle_on: bool,
     pub shuffle_state: Option<ShuffleState>,
@@ -1302,7 +1317,10 @@ pub struct App {
     pub lyrics_key: String,
     pub lyrics_loading: bool,
     pub lyrics_search: Option<LyricsSearchState>,
+    /// Búsqueda manual de portada (encima de todo, captura el teclado).
+    pub cover_search: Option<crate::app::cover_search::CoverSearchState>,
     pub lyrics_search_worker: crate::fetch::LyricsSearchWorker,
+    pub cover_search_worker: crate::fetch::CoverSearchWorker,
     pub lyrics_offset_ms: i64,
     /// Desplazamiento calculado con el mapa de audio (no persistido).
     pub lyrics_auto_offset: Option<i64>,
@@ -1425,6 +1443,8 @@ pub struct App {
     pub dragging_volume: bool,
     pub resize_drag: Option<Pane>,
     pub last_main: Rect,
+    /// Último layout dibujado. La rueda decide qué panel desplazar con él.
+    pub last_layout: crate::ui::Layout,
     pub drag_ratio: Option<f32>,
     pub layout_selected: usize,
     pub context: Option<ContextMenu>,
@@ -1474,7 +1494,7 @@ impl App {
         let viz = Viz::from_preset(&cfg.ui.viz);
         let mini_viz = Viz::from_preset(&cfg.ui.viz);
         let player_volume = cfg.player.volume;
-        let fx_fps = cfg.ui.fx_fps.clamp(5, 60) as f32;
+        let fx_fps = cfg.ui.fx_fps.clamp(5, MAX_FX_FPS as u32) as f32;
         let social = if cfg.server.url.is_empty() {
             None
         } else {
@@ -1567,6 +1587,7 @@ impl App {
             history: Vec::new(),
             play_context: Vec::new(),
             context_index: 0,
+            context_label: String::new(),
             repeat_mode: match cfg.playback.repeat.as_str() {
                 "all" => RepeatMode::All,
                 "one" => RepeatMode::One,
@@ -1606,7 +1627,9 @@ impl App {
             lyrics_key: String::new(),
             lyrics_loading: false,
             lyrics_search: None,
+            cover_search: None,
             lyrics_search_worker: crate::fetch::LyricsSearchWorker::start(cfg.lyrics.clone()),
+            cover_search_worker: crate::fetch::CoverSearchWorker::start(),
             lyrics_offset_ms: 0,
             lyrics_auto_offset: None,
             lyrics_retry: std::collections::HashSet::new(),
@@ -1696,6 +1719,7 @@ impl App {
             dragging_volume: false,
             resize_drag: None,
             last_main: Rect::default(),
+            last_layout: crate::ui::Layout::default(),
             drag_ratio: None,
             layout_selected: 0,
             context: None,
@@ -2496,25 +2520,29 @@ impl App {
             .download(&track.key, DownloadSource::Url(url), self.cfg.media_dir());
     }
 
-    /// Lanza el actualizador del repo en segundo plano. La TUI sigue viva
-    /// hasta que termina; entonces se cierra para dejar paso a la versión
-    /// nueva.
+    /// Lanza la actualización en segundo plano: descarga el binario de la
+    /// release (o recompila, si esto es un checkout). La TUI sigue viva hasta
+    /// que termina; entonces se cierra para dejar paso a la versión nueva.
     fn start_update(&mut self) {
         if self.update_run.is_some() {
             return;
         }
-        match crate::version::spawn_update() {
+        match crate::version::spawn_update(self.update_info.clone()) {
             Some(rx) => {
                 self.update_run = Some(rx);
                 self.update_started = Some(Instant::now());
                 self.update_finished = None;
                 self.overlay = Overlay::Update;
-                self.set_status("actualizando spote… se cerrará al terminar");
+                self.set_status(if self.update_info.as_ref().is_some_and(|info| info.is_download()) {
+                    "descargando la versión nueva… se cerrará al terminar"
+                } else {
+                    "actualizando spote… se cerrará al terminar"
+                });
             }
             None => {
                 self.overlay = Overlay::None;
                 self.toast(
-                    "no encuentro scripts/install.sh; actualiza a mano con git pull",
+                    "no puedo actualizar desde aquí; descarga la release a mano",
                     ToastKind::Error,
                 );
             }
@@ -2611,16 +2639,21 @@ impl App {
     }
 
     /// Define el contexto de reproducción (vista, búsqueda, álbum, artista).
-    pub fn set_context(&mut self, entries: Vec<QueueEntry>, index: usize) {
+    /// `label` describe de dónde salió («álbum X», «lista Y»): el panel de la
+    /// cola lo pinta en la línea que separa la cola del usuario de la que va
+    /// por defecto.
+    pub fn set_context(&mut self, entries: Vec<QueueEntry>, index: usize, label: impl Into<String>) {
         if entries.is_empty() {
             self.play_context.clear();
             self.context_index = 0;
+            self.context_label.clear();
             self.shuffle_state = None;
             return;
         }
         let index = index.min(entries.len().saturating_sub(1));
         self.play_context = entries;
         self.context_index = index;
+        self.context_label = label.into();
         self.shuffle_state = if self.shuffle_on {
             let mut state = ShuffleState::new(self.play_context.len(), index);
             state.enable(self.play_context.len(), index);
@@ -2639,6 +2672,90 @@ impl App {
             let mut state = ShuffleState::new(len, current);
             state.enable(len, current);
             self.shuffle_state = Some(state);
+        }
+    }
+
+    /// Etiqueta del contexto cuando nace de la lista que se está viendo. La
+    /// pinta la línea divisoria de la cola por defecto.
+    fn view_context_label(&self) -> String {
+        if let LibFilter::Playlist(id) = self.lib_filter {
+            let name = self
+                .lib
+                .playlists()
+                .ok()
+                .and_then(|lists| lists.into_iter().find(|list| list.id == id))
+                .map(|list| list.name)
+                .unwrap_or_else(|| "lista".to_string());
+            return format!("lista {name}");
+        }
+        match self.tab {
+            Tab::Library | Tab::Now => format!("librería · {}", self.lib_filter.label()),
+            Tab::Albums => "discos".to_string(),
+            Tab::Search => "buscar".to_string(),
+            Tab::Room => "sala".to_string(),
+            Tab::Audio | Tab::Settings => "spote".to_string(),
+        }
+    }
+
+    /// Entradas del contexto que sonarían a continuación si la cola del
+    /// usuario estuviera vacía. Es la «cola por defecto» que el panel enseña
+    /// bajo la línea divisoria; con aleatorio manda el orden de la baraja.
+    pub fn default_queue_indices(&self) -> Vec<usize> {
+        const PREVIEW: usize = 64;
+        let len = self.play_context.len();
+        if len <= 1 {
+            return Vec::new();
+        }
+        let mut upcoming: Vec<usize> = if self.shuffle_on {
+            self.shuffle_state
+                .as_ref()
+                .map(|state| state.upcoming(len, true, PREVIEW))
+                .filter(|indices| !indices.is_empty())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        if upcoming.is_empty() {
+            let current = self.context_index.min(len - 1);
+            upcoming = (1..len.min(PREVIEW + 1))
+                .map(|step| (current + step) % len)
+                .collect();
+        }
+        // Lo que ya está encolado a mano no se repite aquí: en el panel se
+        // verían dos veces la misma pista.
+        if self.queue.is_empty() {
+            return upcoming;
+        }
+        upcoming.retain(|index| {
+            self.play_context.get(*index).is_some_and(|entry| {
+                !self
+                    .queue
+                    .iter()
+                    .any(|queued| queued.track.key == entry.track.key)
+            })
+        });
+        upcoming
+    }
+
+    /// Siguiente manual dentro del contexto. Pulsar «siguiente» a mano pide
+    /// otra canción: al llegar al final se da la vuelta en vez de dejar la
+    /// reproducción parada (el avance automático sí respeta el bucle).
+    fn manual_context_advance(&mut self, len: usize, current: usize) -> Advance {
+        if self.shuffle_on {
+            self.ensure_shuffle(len, current);
+            if let Some(state) = self.shuffle_state.as_mut() {
+                let advance = state.next(len, self.repeat_mode);
+                if !matches!(advance, Advance::Stop) {
+                    return advance;
+                }
+                // Fin de baraja: se vuelve a barajar con la actual al frente.
+                return state.next(len, RepeatMode::All);
+            }
+            return Advance::Stop;
+        }
+        match playback::manual_next(current, len, self.repeat_mode) {
+            Advance::Stop => playback::manual_next(current, len, RepeatMode::All),
+            other => other,
         }
     }
 
@@ -2792,7 +2909,8 @@ impl App {
                         path: row.path.clone().filter(|path| path.exists()),
                     })
                     .collect();
-                self.set_context(entries, self.selected);
+                let label = self.view_context_label();
+                self.set_context(entries, self.selected, label);
             }
             let len = if self.play_context.is_empty() {
                 self.view.len()
@@ -2932,20 +3050,13 @@ impl App {
         if !self.play_context.is_empty() {
             let len = self.play_context.len();
             let current = self.context_index.min(len.saturating_sub(1));
-            let advance = if self.shuffle_on {
-                self.ensure_shuffle(len, current);
-                self.shuffle_state
-                    .as_mut()
-                    .map(|state| state.next(len, self.repeat_mode))
-                    .unwrap_or(Advance::Stop)
-            } else {
-                playback::manual_next(current, len, self.repeat_mode)
-            };
+            let advance = self.manual_context_advance(len, current);
             self.apply_advance(advance);
             return;
         }
-        let wrap = self.repeat_mode == RepeatMode::All;
-        self.play_view_step(1, wrap, true, false);
+        // Sin contexto, la lista que se está viendo hace de cola por defecto:
+        // «siguiente» siempre encuentra algo, también al final.
+        self.play_view_step(1, true, true, false);
     }
 
     pub fn prev_track(&mut self) {
@@ -3759,6 +3870,7 @@ impl App {
         self.poll_tunebat();
         self.poll_lyrics();
         self.poll_lyrics_search();
+        self.poll_cover_search();
         self.poll_spotify(dt);
         self.poll_mini();
         self.poll_mpris();
@@ -3817,13 +3929,29 @@ impl App {
 
     /// Ritmo del canvas a pantalla completa (fondo del visualizador, zen).
     /// El canvas es una sola capa: puede ir a la frecuencia completa del
-    /// ajuste. En pausa, 10 (como el diseño).
+    /// ajuste. En pausa baja a 24: a 10 el movimiento se veía a saltos.
     pub fn full_effects_hz(&self) -> f32 {
-        let hz = self.fx_fps.clamp(4.0, 60.0);
+        let hz = self.fx_fps.clamp(4.0, MAX_FX_FPS);
         if self.now.playing {
             hz
         } else {
-            hz.min(10.0)
+            hz.min(PAUSED_FX_FPS)
+        }
+    }
+
+    /// Ritmo al que el bucle tiene que despertar cuando nada más anima. En
+    /// pausa el canvas sigue moviéndose y el sondeo de reposo (50 ms) no llega
+    /// a su siguiente frame; devuelve `None` si no hay efecto en pantalla.
+    pub fn idle_effect_hz(&self) -> Option<f32> {
+        if self.now.playing || !self.show_viz {
+            return None;
+        }
+        let fullscreen =
+            (self.zen && self.now.track.is_some()) || self.fullscreen == Fullscreen::Viz;
+        if fullscreen || self.viz_background {
+            Some(self.full_effects_hz())
+        } else {
+            None
         }
     }
 
@@ -3887,10 +4015,18 @@ impl App {
         // Un cambio de layout necesita el canvas ya: no espera al reloj.
         let size_changed = self.viz.output.w != w || self.viz.output.h != h;
         self.viz_fx.set_hz(hz);
+        let now = Instant::now();
+        // Si el canvas va al mismo ritmo que el bucle, se regenera en cada
+        // frame con el `dt` real: con dos relojes iguales, la tolerancia de
+        // `due` repetía el canvas anterior uno de cada varios frames y el
+        // movimiento daba un tirón perceptible.
+        let frame_synced = hz + 0.5 >= self.cfg.ui.fps as f32;
         let dt = if size_changed {
             Some(1.0 / hz.max(1.0))
+        } else if frame_synced {
+            Some(self.viz_fx.sync(now))
         } else {
-            self.viz_fx.due(Instant::now())
+            self.viz_fx.due(now)
         };
         if let Some(dt) = dt {
             self.viz.render(w, h, &self.audio, pal, dt);
@@ -4181,15 +4317,25 @@ impl App {
                     self.track_download(key, stage.label().to_string(), percent, false);
                 }
                 DownloadEvent::Done { key, path } => {
-                    // yt-dlp deja la miniatura junto al audio. Se registra en
-                    // la librería ya mismo; si no existe, la portada remota de
-                    // Spotify la pedirá el worker de arte.
-                    for ext in ["jpg", "png", "webp"] {
-                        let cover = path.with_extension(ext);
-                        if cover.exists() {
-                            self.lib.set_art(&key, Some(&cover), None).ok();
-                            self.drop_thumbs(&key);
-                            break;
+                    // yt-dlp deja la miniatura del vídeo junto al audio. Solo
+                    // vale como portada si la pista no tiene ya una: la de
+                    // Spotify es la oficial y este paso la pisaba con el
+                    // fotograma del vídeo cada vez que se descargaba.
+                    let has_art = self
+                        .lib
+                        .art_path(&key)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|art| art.exists())
+                        || self.lib.art_url(&key).ok().flatten().is_some();
+                    if !has_art {
+                        for ext in ["jpg", "png", "webp"] {
+                            let cover = path.with_extension(ext);
+                            if cover.exists() {
+                                self.lib.set_art(&key, Some(&cover), None).ok();
+                                self.drop_thumbs(&key);
+                                break;
+                            }
                         }
                     }
                     if let Ok(Some(row)) = self.lib.track_by_key(&key) {
@@ -4343,7 +4489,11 @@ impl App {
             // Si falló, la petición sigue marcada: no se reintenta en bucle
             // cada frame. `drop_thumbs` la limpia cuando cambia la portada.
             if let Some(path) = response.art_path {
-                self.lib.set_art(&response.key, Some(&path), None).ok();
+                // La vista previa de la búsqueda de portada no es la portada
+                // de ninguna pista: no se guarda en la librería.
+                if !crate::fetch::is_cover_preview(&response.key) {
+                    self.lib.set_art(&response.key, Some(&path), None).ok();
+                }
             }
             return;
         }
@@ -5232,7 +5382,7 @@ impl App {
                 key: format!("ambient:{}", track.key),
                 url: url.clone(),
                 local: local.clone(),
-                prefer_url: local.is_none(),
+                prefer_url: url.is_some(),
                 w: 64,
                 h: 32,
                 mode: mosaic_mode,
@@ -5242,7 +5392,8 @@ impl App {
         self.art_request_key = track.key.clone();
         self.art_request_size = (w, h);
         self.art_refresh = false;
-        let prefer_url = local.is_none();
+        // La portada del catálogo manda sobre la miniatura local.
+        let prefer_url = url.is_some();
         self.art_worker.request(ArtRequest {
             key: track.key,
             url,
@@ -5282,7 +5433,7 @@ impl App {
         self.ambient_art = None;
         self.art_worker.request(ArtRequest {
             key: format!("ambient:{}", track.key),
-            prefer_url: local.is_none(),
+            prefer_url: url.is_some(),
             url,
             local,
             w: 64,
@@ -5329,7 +5480,8 @@ impl App {
         // `ensure_ambient_art`). Si cada miniatura de la lista pidiera su
         // ambiente, la cola grande se llenaría de decodificaciones y la
         // portada principal no llegaría nunca.
-        let prefer_url = local.is_none();
+        // La portada del catálogo manda sobre la miniatura local.
+        let prefer_url = url.is_some();
         self.art_worker.request(ArtRequest {
             key: track.key.clone(),
             url,
@@ -5761,7 +5913,8 @@ impl App {
                 QueueEntry { track, path }
             })
             .collect();
-        self.set_context(entries, track_index);
+        let label = format!("búsqueda · {}", self.search.last_query);
+        self.set_context(entries, track_index, label);
         let track = item.to_track();
         if let Ok(id) = self.lib.upsert_track(&track) {
             if let Some(hint) = &track.source_hint {
@@ -5830,7 +5983,8 @@ impl App {
                 path: row.path.clone().filter(|path| path.exists()),
             })
             .collect();
-        self.set_context(entries, index);
+        let label = self.view_context_label();
+        self.set_context(entries, index, label);
         if let Some(row) = self.view.get(index).cloned() {
             self.play_local(row.track, row.path);
         }

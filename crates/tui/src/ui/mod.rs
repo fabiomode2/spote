@@ -46,6 +46,17 @@ const PLAY: &str = "⏵";
 const PAUSE: &str = "⏸";
 
 pub fn draw(app: &mut App, buf: &mut Buffer, area: Rect) {
+    draw_frame(app, buf, area);
+    // Los modales de búsqueda van encima de todo, también de las vistas que
+    // salen por su propio camino (zen, portada a pantalla completa...).
+    if app.cover_search.is_some() {
+        let layout = app.last_layout;
+        let pal = *app.palette.current();
+        draw_cover_search(app, buf, &layout, &pal);
+    }
+}
+
+fn draw_frame(app: &mut App, buf: &mut Buffer, area: Rect) {
     app.art_visible_rect = None;
     app.wallpaper_rect = if app.cfg.ui.fx.backdrop == "wallpaper" && !app.zen {
         Some(area)
@@ -93,48 +104,55 @@ pub fn draw(app: &mut App, buf: &mut Buffer, area: Rect) {
         app.detail.is_some() && !detail_expand,
     );
     app.last_main = layout.main;
+    app.last_layout = layout;
     app.hit.clear();
     let pal = *app.palette.current();
-    let zen = app.zen && app.show_viz;
+    let zen = zen_active(app.zen, app.show_viz, app.now.track.is_some());
     // Con el visualizador a pantalla completa, el fondo ambiental queda detrás
     // de una capa opaca: no se regenera (era el doble de trabajo por frame).
+    // El zen pinta el efecto sobre toda la pantalla aunque el bloque central
+    // sea diminuto: si no, se quedaría con el contenido del frame anterior.
     let viz_fullscreen =
         (app.viz_background || zen || app.fullscreen == crate::app::Fullscreen::Viz)
             && app.show_viz
-            && layout.main.height > 2;
-
-    // Con mosaico, el fondo base no debe latir: si cambia cada frame, el
-    // mosaico mezcla contra colores nuevos y la terminal acaba repintando
-    // toda la pantalla a 60 Hz aunque el mosaico avance a 30.
-    let reactive_background = app.cfg.ui.fx.backdrop != "mosaic";
-    background(
-        buf,
-        area,
-        &pal,
-        app.intro,
-        if reactive_background {
-            app.audio.bass
-        } else {
-            0.0
-        },
-        if reactive_background {
-            app.audio.kick_pulse
-        } else {
-            0.0
-        },
-        if reactive_background {
-            app.song_intensity
-        } else {
-            0.0
-        },
-    );
-    // Mosaico de portada: va detrás de absolutamente todo. Se pinta antes que
-    // los paneles para que estos solo lo dejen entrever con su transparencia.
+            && (zen || layout.main.height > 2);
     let fullscreen_viz = app.fullscreen == crate::app::Fullscreen::Viz && viz_fullscreen;
     let black_fullscreen = fullscreen_viz && app.cfg.ui.fx.fullscreen_backdrop == "black";
-    if !black_fullscreen
-        && (app.cfg.ui.fx.backdrop == "mosaic" || app.cfg.ui.fx.ambient == "mosaic")
-    {
+    // Zen y `V` sobre negro los tapa el canvas del efecto: el gradiente base no
+    // se llega a ver y era un `mix_oklab` por celda y frame (el gasto más
+    // grande del frame, y la causa de que el efecto perdiera frames).
+    let opaque_viz = zen || black_fullscreen;
+
+    if !opaque_viz {
+        // Con mosaico, el fondo base no debe latir: si cambia cada frame, el
+        // mosaico mezcla contra colores nuevos y la terminal acaba repintando
+        // toda la pantalla a 60 Hz aunque el mosaico avance a 30.
+        let reactive_background = app.cfg.ui.fx.backdrop != "mosaic";
+        background(
+            buf,
+            area,
+            &pal,
+            app.intro,
+            if reactive_background {
+                app.audio.bass
+            } else {
+                0.0
+            },
+            if reactive_background {
+                app.audio.kick_pulse
+            } else {
+                0.0
+            },
+            if reactive_background {
+                app.song_intensity
+            } else {
+                0.0
+            },
+        );
+    }
+    // Mosaico de portada: va detrás de absolutamente todo. Se pinta antes que
+    // los paneles para que estos solo lo dejen entrever con su transparencia.
+    if !opaque_viz && (app.cfg.ui.fx.backdrop == "mosaic" || app.cfg.ui.fx.ambient == "mosaic") {
         mosaic::draw(app, buf, area, &pal);
     }
     // Fondo ambiental: un efecto ruidoso (void/neural/glitch/aurora) a baja
@@ -163,23 +181,18 @@ pub fn draw(app: &mut App, buf: &mut Buffer, area: Rect) {
     }
     if viz_fullscreen {
         let hz = app.full_effects_hz();
-        // En zen el efecto se ancla abajo: el fondo/mosaico se ve arriba y la
-        // animación empieza más abajo, como una banda de escenario.
-        let zen_viz = if zen && app.fullscreen != crate::app::Fullscreen::Viz {
-            let pct = app.cfg.ui.zen_viz_pct.clamp(30, 100) as u32;
-            let h = (area.height as u32 * pct / 100) as u16;
-            Some(Rect::new(
-                area.x,
-                area.y + area.height.saturating_sub(h),
-                area.width,
-                h.max(6),
-            ))
-        } else {
-            None
-        };
-        let viz_rect = zen_viz.unwrap_or(layout.full);
+        // El efecto ocupa siempre la pantalla entera. En zen era una banda
+        // anclada abajo (`zen_viz_pct`, 55 % de fábrica) y la animación se
+        // quedaba a media pantalla; el canvas era además más bajo que el
+        // terminal, así que el dibujo salía achatado.
+        let viz_rect = layout.full;
         app.pump_viz(viz_rect.width.max(20), viz_rect.height.max(6), hz, &pal);
-        if fullscreen_viz {
+        if zen {
+            // Capa opaca sobre toda la pantalla: el gradiente propio del efecto
+            // sustituye al fondo de la UI, que en zen no se pinta. Así no hay
+            // costura entre el efecto y el mosaico (que tampoco se genera).
+            blit_viz_cover(app, buf, viz_rect, 0, 1.0, VIZ_SCALE);
+        } else if fullscreen_viz {
             // A pantalla completa manda el fondo propio del efecto: las celdas
             // vacías del canvas llevan el gradiente de la paleta. Si el ajuste
             // pide mosaico se deja asomar un poco; en negro, manda el efecto.
@@ -189,13 +202,11 @@ pub fn draw(app: &mut App, buf: &mut Buffer, area: Rect) {
                 0.82
             };
             blit_viz_cover(app, buf, viz_rect, 0, bg_amount, VIZ_SCALE);
-        } else if zen {
-            blit_viz(app, buf, viz_rect, 0, 0.95, 0.0, VIZ_SCALE);
         } else {
             blit_viz(app, buf, viz_rect, 0, 0.32, 0.10, VIZ_SCALE);
         }
     }
-    if app.zen {
+    if zen {
         // Zen de verdad: visual a pantalla completa y una sola línea de
         // progreso. Sin transporte gigante, hint ni barras que tapen el arte.
         chrome::draw_zen_bar(app, buf, &layout, &pal);
@@ -451,6 +462,15 @@ fn palette_bg(app: &App) -> Rgb {
     app.palette.current().bg_deep
 }
 
+/// Zen solo tiene sentido cuando hay algo que mirar.
+///
+/// Sin pista cargada el visualizador no tiene audio y la barra de progreso marca
+/// 00:00, así que la pantalla entera queda en negro y parece que spote no ha
+/// arrancado. En ese caso se dibuja el shell normal.
+fn zen_active(zen: bool, show_viz: bool, has_track: bool) -> bool {
+    zen && show_viz && has_track
+}
+
 /// Recorta por caracteres, nunca por bytes: los títulos con acentos o
 /// japoneses partían a mitad de un carácter y paniqueaban.
 fn truncate_chars(text: &mut String, max: usize) {
@@ -539,6 +559,21 @@ fn put(buf: &mut Buffer, x: u16, y: u16, text: &str, fg: Color, bg: Option<Color
     }
     let max_width = (area.x + area.width - x) as usize;
     buf.set_stringn(x, y, text, max_width, style);
+}
+
+/// Color de los títulos de pista en las listas.
+///
+/// Iban en `muted` (gris) mientras el artista va en color: el ojo se iba al
+/// artista y el título había que buscarlo. El título va casi a color de texto
+/// pleno y el artista conserva su acento.
+pub(super) fn title_color(pal: &Palette, playing: bool, selected: bool) -> Color {
+    if playing {
+        color(pal.primary)
+    } else if selected {
+        color(pal.text)
+    } else {
+        color(mix_oklab(pal.text, pal.muted, 0.18))
+    }
 }
 
 fn put_bg(buf: &mut Buffer, x: u16, y: u16, bg: Rgb) {
@@ -687,6 +722,9 @@ fn background(
     // bajo y se queda unos instantes para que la pantalla "respire" con la
     // canción. Los paneles tapan el centro y dejan ver el marco.
     let glow = (bass * 0.10 + kick * 0.08 + song * 0.06).clamp(0.0, 0.16);
+    // Sin señal el borde no se enciende: el color de la fila vale para todas
+    // sus celdas y se ahorra el `mix` por celda (era lo más caro del frame).
+    let flat = glow < 0.002;
     for row in 0..height {
         let y = area.y + row as u16;
         let t = row as f32 / height.max(1) as f32;
@@ -694,6 +732,15 @@ fn background(
         let base = mix_oklab(pal.bg_deep, base, intro);
         let start = (y - buf_area.y) as usize * width;
         let range = start..start + width;
+        if flat {
+            let fg = color(base);
+            for cell in buf.content[range].iter_mut() {
+                cell.set_symbol(" ");
+                cell.set_fg(fg);
+                cell.set_bg(fg);
+            }
+            continue;
+        }
         let edge_y = ((t * 2.0 - 1.0).abs()).powf(1.7);
         for (column, cell) in buf.content[range].iter_mut().enumerate() {
             let nx = column as f32 / width.max(1) as f32;
@@ -1014,6 +1061,227 @@ mod tests {
         let mut short = "abc".to_string();
         truncate_chars(&mut short, 10);
         assert_eq!(short, "abc");
+    }
+
+    fn rgb_of(color: Color) -> (u8, u8, u8) {
+        match color {
+            Color::Rgb(r, g, b) => (r, g, b),
+            other => panic!("color inesperado: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn list_titles_are_brighter_than_the_old_grey() {
+        let pal = Palette::dark();
+        let idle = rgb_of(title_color(&pal, false, false));
+        let muted = rgb_of(color(pal.muted));
+        let brightness = |c: (u8, u8, u8)| u32::from(c.0) + u32::from(c.1) + u32::from(c.2);
+        assert!(
+            brightness(idle) > brightness(muted) + 60,
+            "el título sigue apagado: {idle:?} vs {muted:?}"
+        );
+        // Lo que suena se marca con el acento del tema.
+        assert_eq!(rgb_of(title_color(&pal, true, false)), rgb_of(color(pal.primary)));
+        // La fila elegida usa el color de texto pleno.
+        assert_eq!(rgb_of(title_color(&pal, false, true)), rgb_of(color(pal.text)));
+    }
+
+    #[test]
+    fn zen_needs_a_track_to_take_over_the_screen() {
+        // Zen activo con pista: el visual manda.
+        assert!(zen_active(true, true, true));
+        // Zen sin pista dejaría la pantalla en negro: manda el shell.
+        assert!(!zen_active(true, true, false));
+        // Sin visualizador no hay zen posible.
+        assert!(!zen_active(true, false, true));
+        assert!(!zen_active(false, true, true));
+    }
+
+    /// Dibuja un frame de zen y devuelve el App y el buffer resultante.
+    fn zen_frame(width: u16, height: u16) -> (App, Buffer) {
+        let (mut app, _lock) = test_app("zen");
+        app.zen = true;
+        app.cfg.ui.zen = true;
+        app.show_viz = true;
+        app.cfg.ui.viz_enabled = true;
+        app.now.track = Some(spote_protocol::TrackRef::new(
+            "isrc:ZEN", "Pista", "Artista",
+        ));
+        let area = Rect::new(0, 0, width, height);
+        let mut buf = Buffer::empty(area);
+        draw(&mut app, &mut buf, area);
+        (app, buf)
+    }
+
+    /// App con HOME temporal: `App::new` abre la base de datos y crea carpetas.
+    /// El turno (`MutexGuard`) va con el App: `SPOTE_HOME` es global y sin él
+    /// dos tests acaban compartiendo base de datos.
+    fn test_app(name: &str) -> (App, std::sync::MutexGuard<'static, ()>) {
+        let lock = crate::test_support::home_lock();
+        let home = std::env::temp_dir().join(format!("spote-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("SPOTE_HOME", &home);
+        // Los workers crean clientes HTTP y sin proveedor de cripto panican.
+        spote_core::crypto::install();
+        let mut cfg = spote_core::config::Config::default();
+        cfg.server.url.clear();
+        cfg.ui.viz_enabled = false;
+        (App::new(cfg).unwrap(), lock)
+    }
+
+    fn buffer_rows(buf: &Buffer) -> Vec<String> {
+        let area = *buf.area();
+        (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// App con un contexto de ocho pistas empezado por la tercera.
+    fn context_app(name: &str) -> (App, std::sync::MutexGuard<'static, ()>) {
+        let (mut app, lock) = test_app(name);
+        let entries: Vec<crate::app::QueueEntry> = (0..8)
+            .map(|i| crate::app::QueueEntry {
+                track: spote_protocol::TrackRef::new(
+                    format!("isrc:Q{i}"),
+                    format!("Tema {i} de la lista"),
+                    format!("Artista {i}"),
+                ),
+                path: None,
+            })
+            .collect();
+        app.set_context(entries, 2, "lista Verano");
+        app.now.track = app.play_context.get(2).map(|entry| entry.track.clone());
+        (app, lock)
+    }
+
+    #[test]
+    fn default_queue_shows_the_context_under_a_divider() {
+        let (mut app, _lock) = context_app("queue-default");
+        // El siguiente del contexto da la vuelta al llegar al final: pulsar
+        // «siguiente» a mano siempre encuentra canción.
+        assert_eq!(app.default_queue_indices(), vec![3, 4, 5, 6, 7, 0, 1]);
+        let area = Rect::new(0, 0, 140, 44);
+        let mut buf = Buffer::empty(area);
+        draw(&mut app, &mut buf, area);
+        let rows = buffer_rows(&buf);
+        // Sin nada encolado, el panel enseña la cola por defecto y lo dice.
+        assert!(
+            rows.iter().any(|row| row.contains("COLA · POR DEFECTO")),
+            "el panel no anuncia la cola por defecto:\n{}",
+            rows.join("\n")
+        );
+        let divider = rows
+            .iter()
+            .position(|row| row.contains("por defecto · lista Verano"))
+            .expect("sin línea divisoria con el origen del contexto");
+        assert!(rows[divider].contains('┄'), "la divisoria no es discontinua");
+        // Debajo van las siguientes del contexto, y se puede saltar a ellas.
+        assert!(rows[divider + 1].contains("Tema 3"), "no sigue la lista");
+        let row = divider as u16 + 1;
+        assert!(
+            (0..area.width).any(|x| matches!(app.hit.hit(x, row), Some(Action::ContextRow(_)))),
+            "la fila por defecto no es pinchable"
+        );
+        // Lo que suena ya está arriba: no se repite en la lista de siguientes.
+        assert!(!rows[divider + 1].contains("Tema 2"));
+    }
+
+    #[test]
+    fn user_queue_keeps_its_place_above_the_default_one() {
+        let (mut app, _lock) = context_app("queue-user");
+        app.queue_track(app.play_context[3].track.clone(), None);
+        app.queue_track(app.play_context[4].track.clone(), None);
+        // Lo encolado no vuelve a salir en la cola por defecto.
+        let upcoming = app.default_queue_indices();
+        assert!(!upcoming.contains(&3) && !upcoming.contains(&4), "{upcoming:?}");
+
+        let area = Rect::new(0, 0, 140, 44);
+        let mut buf = Buffer::empty(area);
+        draw(&mut app, &mut buf, area);
+        let rows = buffer_rows(&buf);
+        assert!(rows.iter().any(|row| row.contains("COLA────")), "título de la cola del usuario");
+        let user_row = rows
+            .iter()
+            .position(|row| row.contains("Tema 3"))
+            .expect("falta la primera entrada encolada");
+        let divider = rows
+            .iter()
+            .position(|row| row.contains("por defecto · lista Verano"))
+            .expect("sin línea divisoria");
+        assert!(
+            user_row < divider,
+            "la cola del usuario tiene que ir por encima:\n{}",
+            rows.join("\n")
+        );
+        assert!(rows[divider + 1].contains("Tema 5"), "no sigue el contexto");
+    }
+
+    #[test]
+    fn mosaic_beat_brightens_and_shoves_the_backdrop() {
+        let (mut app, _lock) = test_app("mosaic-beat");
+        let track = spote_protocol::TrackRef::new("isrc:M", "Pista", "Artista");
+        app.now.track = Some(track.clone());
+        let mut art = spote_core::artwork::CoverArt::new(8, 4);
+        for y in 0..4u16 {
+            for x in 0..8u16 {
+                art.set(
+                    x,
+                    y,
+                    spote_core::artwork::ArtCell {
+                        ch: '▀',
+                        fg: (30 + x as u8 * 20, 40 + y as u8 * 30, 90),
+                        bg: Some((10, 10 + x as u8 * 10, 40)),
+                    },
+                );
+            }
+        }
+        let mode = spote_core::artwork::ArtMode::parse(&app.cfg.ui.fx.mosaic_mode)
+            .unwrap_or(spote_core::artwork::ArtMode::Half);
+        app.ambient_art = Some(art);
+        app.ambient_art_key = format!("{}:{}", track.key, mode.label());
+        let pal = *app.palette.current();
+        let area = Rect::new(0, 0, 60, 16);
+
+        app.mosaic_beat_env = 0.0;
+        let mut quiet = Buffer::empty(area);
+        mosaic::draw(&mut app, &mut quiet, area, &pal);
+        app.mosaic_beat_env = 1.0;
+        let mut loud = Buffer::empty(area);
+        mosaic::draw(&mut app, &mut loud, area, &pal);
+        assert_ne!(
+            quiet.content(),
+            loud.content(),
+            "el golpe del bombo no cambia nada del mosaico"
+        );
+    }
+
+    #[test]
+    fn zen_paints_the_effect_over_the_whole_screen() {
+        let (app, buf) = zen_frame(100, 32);
+        // El canvas mide la pantalla entera. Con la banda del 55 % anclada
+        // abajo, la animación se quedaba a media altura y salía achatada.
+        assert_eq!((app.viz.output.w, app.viz.output.h), (100, 32));
+        // Todas las filas menos la de la barra de zen las pinta el efecto: el
+        // canvas va opaco (alfa 1) y su color llega tal cual al fondo de la
+        // celda. Antes la animación solo cubría el 55 % de abajo.
+        for y in 0..31u16 {
+            for x in 0..100u16 {
+                let src = app
+                    .viz
+                    .output
+                    .get(i32::from(x), i32::from(y))
+                    .expect("celda del canvas");
+                assert_eq!(
+                    buf[(x, y)].bg,
+                    color(src.fg),
+                    "la celda {x},{y} no la pinta el efecto"
+                );
+            }
+        }
     }
 
     #[test]

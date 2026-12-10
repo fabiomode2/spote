@@ -230,6 +230,27 @@ impl ShuffleState {
         &self.order
     }
 
+    /// Índices que sonarían a continuación desde el cursor, sin moverlo.
+    ///
+    /// Es lo que el panel de la cola enseña como «por defecto» cuando el
+    /// aleatorio está activo: el orden real de la baraja, no el de la lista.
+    /// Con `wrap` se continúa por el principio al agotar la baraja; `limit`
+    /// acota el resultado (el panel no pinta más de una pantalla).
+    pub fn upcoming(&self, len: usize, wrap: bool, limit: usize) -> Vec<usize> {
+        if len == 0 || limit == 0 || self.order.len() != len || self.pos >= len {
+            return Vec::new();
+        }
+        let steps = if wrap {
+            len - 1
+        } else {
+            len.saturating_sub(self.pos + 1)
+        }
+        .min(limit);
+        (1..=steps)
+            .map(|step| self.order[(self.pos + step) % len])
+            .collect()
+    }
+
     /// Indica si el shuffle está activo.
     pub fn is_enabled(&self) -> bool {
         self.enabled
@@ -717,6 +738,47 @@ mod tests {
                 assert_eq!(state.prev(len), None);
             }
         }
+    }
+
+    #[test]
+    fn shuffle_upcoming_previews_the_rest_of_the_deck() {
+        let len = 6;
+        let current = 2;
+        let mut state = ShuffleState::new(len, current);
+        state.enable(len, current);
+        let order = state.order_snapshot().to_vec();
+
+        // Sin dar la vuelta: lo que queda delante del cursor, en orden.
+        let upcoming = state.upcoming(len, false, 10);
+        assert_eq!(upcoming, order[1..].to_vec());
+
+        // Con vuelta: la baraja entera menos la actual, sin repetirla.
+        let wrapped = state.upcoming(len, true, 10);
+        assert_eq!(wrapped.len(), len - 1);
+        let expected: Vec<usize> = (0..len).filter(|index| *index != current).collect();
+        assert_eq!(sorted(wrapped), expected);
+
+        // `limit` acota y una longitud desincronizada no inventa índices.
+        assert_eq!(state.upcoming(len, true, 2).len(), 2);
+        assert!(state.upcoming(len + 1, true, 10).is_empty());
+        assert!(state.upcoming(0, true, 10).is_empty());
+    }
+
+    #[test]
+    fn shuffle_upcoming_advances_with_the_cursor() {
+        let len = 5;
+        let mut state = ShuffleState::new(len, 0);
+        state.enable(len, 0);
+        let order = state.order_snapshot().to_vec();
+        assert_eq!(state.upcoming(len, false, 3), order[1..4].to_vec());
+        // Tras avanzar una vez, el primero de la vista previa es el siguiente
+        // de la baraja (el panel tiene que decir lo mismo que va a sonar).
+        let next = state.next(len, RepeatMode::Off);
+        let Advance::To(next) = next else {
+            panic!("la baraja no avanzó");
+        };
+        assert_eq!(state.upcoming(len, false, 1).first().copied(), order.get(2).copied());
+        assert_ne!(next, order[0]);
     }
 
     #[test]

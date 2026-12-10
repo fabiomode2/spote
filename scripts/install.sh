@@ -2,6 +2,7 @@
 # Instalación y actualización de spote.
 #
 #   ./scripts/install.sh                  # compila, instala y prepara ASR
+#   ./scripts/install.sh --prebuilt       # baja el binario de la última release
 #   ./scripts/install.sh --update         # git pull + recompilar + instalar
 #   ./scripts/install.sh --no-asr         # sin faster-whisper
 #
@@ -21,11 +22,14 @@ VENV="${SPOTE_VENV:-$DATA_DIR/venv}"
 ASR=1
 UPDATE=0
 WITH_MINI=1
+PREBUILT=0
+REPO="fabiomode2/spote"
 
 usage() {
   cat <<EOF
 uso: scripts/install.sh [opciones]
 
+  --prebuilt            descarga el binario de la última release (sin compilar)
   --update              git pull --ff-only antes de compilar
   --no-asr              no instala faster-whisper
   --no-mini             no compila/instala spote-mini (servidores sin GUI)
@@ -38,6 +42,7 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --prebuilt) PREBUILT=1 ;;
     --update) UPDATE=1 ;;
     --no-asr) ASR=0 ;;
     --no-mini) WITH_MINI=0 ;;
@@ -77,39 +82,105 @@ if [[ "$UPDATE" == 1 ]]; then
   fi
 fi
 
-command -v cargo >/dev/null || {
-  echo "falta cargo. Instala Rust: https://rustup.rs" >&2
-  exit 1
+# Binario de la release: mismo sha256 publicado, sin tocar Rust.
+install_prebuilt() {
+  local triple version asset url tmp expected actual
+  triple="$(uname -m)-unknown-linux-gnu"
+  version="${SPOTE_PREBUILT_VERSION:-}"
+  if [[ -z "$version" ]]; then
+    # Sin API (limita por IP): el redirect de /releases/latest ya dice el tag.
+    local tag_url
+    tag_url="$(curl -fsSL -o /dev/null -w '%{redirect_url}' \
+      "https://github.com/$REPO/releases/latest" 2>/dev/null || true)"
+    version="${tag_url##*/}"
+    version="${version#v}"
+  fi
+  if [[ -z "$version" ]]; then
+    warn "no pude consultar la última release"
+    return 1
+  fi
+  say "descargando spote v$version ($triple)"
+  asset="spote-${triple}"
+  url="https://github.com/$REPO/releases/latest/download/${asset}"
+  tmp="$(mktemp)"
+  if ! curl -fsSL --retry 2 -o "$tmp" "$url"; then
+    rm -f "$tmp"
+    warn "no hay binario publicado para $triple en v$version"
+    return 1
+  fi
+  if curl -fsSL --retry 2 -o "$tmp.sha256" "$url.sha256" 2>/dev/null; then
+    expected="$(tr -d '[:space:]' < "$tmp.sha256")"
+    actual="$(sha256sum "$tmp" | awk '{print $1}')"
+    rm -f "$tmp.sha256"
+    if [[ "$expected" != "$actual" ]]; then
+      warn "el sha256 no coincide ($actual != $expected)"
+      rm -f "$tmp"
+      return 1
+    fi
+  fi
+  install -d "$BIN_DIR"
+  install -m 755 "$tmp" "$BIN_DIR/.spote.new"
+  mv -f "$BIN_DIR/.spote.new" "$BIN_DIR/spote"
+  rm -f "$tmp"
+  say "spote v$version instalado desde la release"
+  # El servidor social no siempre hace falta: si está publicado, se instala.
+  local server="spoted-${triple}"
+  if curl -fsSL --retry 1 -o "$tmp" \
+    "https://github.com/$REPO/releases/latest/download/${server}" 2>/dev/null; then
+    install -m 755 "$tmp" "$BIN_DIR/.spoted.new"
+    mv -f "$BIN_DIR/.spoted.new" "$BIN_DIR/spoted"
+    rm -f "$tmp"
+  fi
+  return 0
 }
-for tool in mpv ffmpeg yt-dlp; do
-  command -v "$tool" >/dev/null || warn "falta $tool en el PATH (la app funcionará a medias)"
-done
 
-say "compilando spote (release)"
-(cd "$ROOT" && cargo build --release --locked -p spote-tui -p spote-server)
-MINI_BUILT=0
-if [[ "$WITH_MINI" == 1 ]]; then
-  say "compilando spote-mini (release)"
-  if (cd "$ROOT" && cargo build --release --locked -p spote-mini); then
-    MINI_BUILT=1
+PREBUILT_OK=0
+if [[ "$PREBUILT" == 1 ]]; then
+  if install_prebuilt; then
+    PREBUILT_OK=1
+    if [[ "$WITH_MINI" == 1 ]]; then
+      warn "con --prebuilt no se compila spote-mini: sigue como estaba"
+    fi
   else
-    warn "spote-mini no compiló (¿faltan libs gráficas?); instala solo la TUI con --no-mini"
+    warn "sin binario precompilado; compilo desde el código"
   fi
 fi
 
-install -d "$BIN_DIR"
-say "instalando binarios en $BIN_DIR"
-# Se escribe a un temporal y se renombra: reemplazar el binario en marcha con
-# install directo puede fallar con «text file busy».
-install -m 755 "$ROOT/target/release/spote" "$BIN_DIR/.spote.new"
-mv -f "$BIN_DIR/.spote.new" "$BIN_DIR/spote"
-if [[ "$MINI_BUILT" == 1 && -x "$ROOT/target/release/spote-mini" ]]; then
-  install -m 755 "$ROOT/target/release/spote-mini" "$BIN_DIR/.spote-mini.new"
-  mv -f "$BIN_DIR/.spote-mini.new" "$BIN_DIR/spote-mini"
-fi
-if [[ -x "$ROOT/target/release/spoted" ]]; then
-  install -m 755 "$ROOT/target/release/spoted" "$BIN_DIR/.spoted.new"
-  mv -f "$BIN_DIR/.spoted.new" "$BIN_DIR/spoted"
+MINI_BUILT=0
+if [[ "$PREBUILT_OK" == 0 ]]; then
+  command -v cargo >/dev/null || {
+    echo "falta cargo. Instala Rust: https://rustup.rs" >&2
+    exit 1
+  }
+  for tool in mpv ffmpeg yt-dlp; do
+    command -v "$tool" >/dev/null || warn "falta $tool en el PATH (la app funcionará a medias)"
+  done
+
+  say "compilando spote (release)"
+  (cd "$ROOT" && cargo build --release --locked -p spote-tui -p spote-server)
+  if [[ "$WITH_MINI" == 1 ]]; then
+    say "compilando spote-mini (release)"
+    if (cd "$ROOT" && cargo build --release --locked -p spote-mini); then
+      MINI_BUILT=1
+    else
+      warn "spote-mini no compiló (¿faltan libs gráficas?); instala solo la TUI con --no-mini"
+    fi
+  fi
+
+  install -d "$BIN_DIR"
+  say "instalando binarios en $BIN_DIR"
+  # Se escribe a un temporal y se renombra: reemplazar el binario en marcha con
+  # install directo puede fallar con «text file busy».
+  install -m 755 "$ROOT/target/release/spote" "$BIN_DIR/.spote.new"
+  mv -f "$BIN_DIR/.spote.new" "$BIN_DIR/spote"
+  if [[ "$MINI_BUILT" == 1 && -x "$ROOT/target/release/spote-mini" ]]; then
+    install -m 755 "$ROOT/target/release/spote-mini" "$BIN_DIR/.spote-mini.new"
+    mv -f "$BIN_DIR/.spote-mini.new" "$BIN_DIR/spote-mini"
+  fi
+  if [[ -x "$ROOT/target/release/spoted" ]]; then
+    install -m 755 "$ROOT/target/release/spoted" "$BIN_DIR/.spoted.new"
+    mv -f "$BIN_DIR/.spoted.new" "$BIN_DIR/spoted"
+  fi
 fi
 
 install -d "$DATA_DIR/scripts"
@@ -138,7 +209,10 @@ case ":$PATH:" in
   *) warn "añade $BIN_DIR al PATH para lanzar «spote» desde cualquier sitio" ;;
 esac
 
-if [[ "$WITH_MINI" == 1 && "$MINI_BUILT" == 0 ]]; then
+if [[ "$PREBUILT_OK" == 1 ]]; then
+  say "listo · lanza: spote"
+  say "las siguientes actualizaciones se descargan desde la TUI (sin compilar)"
+elif [[ "$WITH_MINI" == 1 && "$MINI_BUILT" == 0 ]]; then
   say "listo (sin mini) · lanza: spote"
   warn "spote-mini no se instaló; usa --no-mini si no tienes libs gráficas"
 else

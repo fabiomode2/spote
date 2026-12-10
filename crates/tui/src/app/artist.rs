@@ -202,7 +202,8 @@ impl App {
                 QueueEntry { track, path }
             })
             .collect();
-        self.set_context(entries, self.artist_selected);
+        let label = format!("artista {}", profile.name);
+        self.set_context(entries, self.artist_selected, label);
         self.play_external_track(spotify_track_ref(track));
     }
 

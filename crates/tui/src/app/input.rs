@@ -275,6 +275,12 @@ impl App {
             }
         }
 
+        // Búsqueda manual de portada: captura todo mientras está abierta.
+        if self.cover_search.is_some() {
+            self.handle_cover_search_key(key);
+            return;
+        }
+
         // Búsqueda manual de letras: captura todo mientras está abierta.
         if self.lyrics_search.is_some() {
             self.handle_lyrics_search_key(key);
@@ -629,10 +635,13 @@ impl App {
             KeyCode::Char('b') => {
                 if self.tab == Tab::Now && self.center_focus == CenterFocus::Lyrics {
                     self.open_lyrics_search();
+                } else if self.tab == Tab::Now && self.center_focus == CenterFocus::Art {
+                    self.open_cover_search();
                 } else {
                     self.viz_background = !self.viz_background;
                 }
             }
+            KeyCode::Char('B') => self.open_cover_search(),
             KeyCode::Char('r') => {
                 self.art_rotate = !self.art_rotate;
                 self.cfg.ui.art_rotate = self.art_rotate;

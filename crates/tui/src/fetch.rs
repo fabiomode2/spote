@@ -256,40 +256,45 @@ fn load_source(
         }
     }
 
-    let mut art_path = request.local.clone();
-    let mut image = request
-        .local
-        .as_ref()
-        .and_then(|path| std::fs::read(path).ok())
-        .and_then(|bytes| decode_image(&bytes).ok());
-    if image.is_none() {
-        if let Some(url) = request.url.as_deref() {
-            let path = cache_art_path(&request.key, url);
-            if path.exists() {
-                image = std::fs::read(&path)
-                    .ok()
-                    .and_then(|bytes| decode_image(&bytes).ok());
-                if image.is_some() {
-                    art_path = Some(path.clone());
-                }
-            }
-            if image.is_none() {
-                if let Some(client) = client {
-                    if let Ok(bytes) = download(client, url) {
-                        let _ = std::fs::create_dir_all(
-                            path.parent().unwrap_or(Path::new("/tmp")),
-                        );
-                        let _ = std::fs::write(&path, &bytes);
-                        image = decode_image(&bytes).ok();
-                        if image.is_some() {
-                            art_path = Some(path);
-                        }
-                    }
-                }
-            }
+    // El orden lo manda `prefer_url`: la portada del catálogo (oficial) gana a
+    // la miniatura local, pero si la remota falla se cae a la local. Antes el
+    // fichero local siempre iba primero y una miniatura de vídeo tapaba la
+    // portada buena para siempre.
+    let remote = |url: &str| -> Option<(image::DynamicImage, PathBuf)> {
+        let path = cache_art_path(&request.key, url);
+        if path.exists() {
+            let image = std::fs::read(&path)
+                .ok()
+                .and_then(|bytes| decode_image(&bytes).ok())?;
+            return Some((image, path));
         }
-    }
-    let image = image?;
+        // `file://` no necesita cliente http (lo usan tests y rutas locales).
+        let bytes = match url.strip_prefix("file://") {
+            Some(path) => std::fs::read(path).ok()?,
+            None => download(client?, url).ok()?,
+        };
+        let image = decode_image(&bytes).ok()?;
+        let _ = std::fs::create_dir_all(path.parent().unwrap_or(Path::new("/tmp")));
+        let _ = std::fs::write(&path, &bytes);
+        Some((image, path))
+    };
+    let local_read = || -> Option<(image::DynamicImage, PathBuf)> {
+        let path = request.local.as_ref()?;
+        let image = std::fs::read(path)
+            .ok()
+            .and_then(|bytes| decode_image(&bytes).ok())?;
+        Some((image, path.clone()))
+    };
+    let by_url = || request.url.as_deref().and_then(remote);
+    let found = if request.prefer_url && request.url.is_some() {
+        by_url().or_else(local_read)
+    } else {
+        local_read().or_else(by_url)
+    };
+    let (image, art_path) = match found {
+        Some((image, path)) => (image, Some(path)),
+        None => return None,
+    };
     let palette = Palette::from_image(&image);
     let entry = SourceEntry {
         image: Arc::new(image),
@@ -495,6 +500,190 @@ fn download(client: &reqwest::blocking::Client, url: &str) -> Result<Vec<u8>, St
         .bytes()
         .map(|bytes| bytes.to_vec())
         .map_err(|err| err.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Portada a mano
+// ---------------------------------------------------------------------------
+
+/// Clave con la que se pide la vista previa de una candidata. Lleva prefijo
+/// para no confundirla con la portada de una pista: estas respuestas no se
+/// escriben en la librería.
+pub fn cover_preview_key(url: &str) -> String {
+    format!("portada-previa:{url}")
+}
+
+pub fn is_cover_preview(key: &str) -> bool {
+    key.starts_with("portada-previa:")
+}
+
+/// Una edición concreta de la canción, con su portada.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoverCandidate {
+    pub url: String,
+    pub album: String,
+    pub artist: String,
+    pub title: String,
+}
+
+pub enum CoverSearchMsg {
+    Results {
+        query_id: u64,
+        query: String,
+        result: Result<Vec<CoverCandidate>, String>,
+    },
+    Applied {
+        key: String,
+        result: Result<PathBuf, String>,
+    },
+}
+
+enum CoverJob {
+    Search {
+        query_id: u64,
+        query: String,
+    },
+    Apply {
+        key: String,
+        url: String,
+        dir: PathBuf,
+    },
+}
+
+/// Búsqueda de portada y aplicación de la elegida, en un hilo aparte: la
+/// descarga no puede bloquear el bucle de la UI.
+pub struct CoverSearchWorker {
+    jobs: Sender<CoverJob>,
+    msgs: Receiver<CoverSearchMsg>,
+    generation: Arc<AtomicU64>,
+}
+
+impl CoverSearchWorker {
+    pub fn start() -> Self {
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<CoverJob>();
+        let (msg_tx, msg_rx) = std::sync::mpsc::channel::<CoverSearchMsg>();
+        let generation = Arc::new(AtomicU64::new(0));
+        std::thread::Builder::new()
+            .name("spote-covers".into())
+            .spawn(move || {
+                let client = reqwest::blocking::Client::builder()
+                    .user_agent(concat!("spote/", env!("CARGO_PKG_VERSION")))
+                    .timeout(std::time::Duration::from_secs(15))
+                    .build()
+                    .ok();
+                while let Ok(job) = job_rx.recv() {
+                    let msg = match job {
+                        CoverJob::Search { query_id, query } => {
+                            // Si hay consultas más nuevas en cola, esta ya no
+                            // interesa: solo se queda la última.
+                            let (query_id, query) = {
+                                let mut latest = (query_id, query);
+                                while let Ok(CoverJob::Search {
+                                    query_id,
+                                    query,
+                                }) = job_rx.try_recv()
+                                {
+                                    latest = (query_id, query);
+                                }
+                                latest
+                            };
+                            CoverSearchMsg::Results {
+                                query_id,
+                                query: query.clone(),
+                                result: search_covers(&query),
+                            }
+                        }
+                        CoverJob::Apply { key, url, dir } => CoverSearchMsg::Applied {
+                            result: install_cover(&dir, &key, &url, client.as_ref()),
+                            key,
+                        },
+                    };
+                    if msg_tx.send(msg).is_err() {
+                        return;
+                    }
+                }
+            })
+            .ok();
+        Self {
+            jobs: job_tx,
+            msgs: msg_rx,
+            generation,
+        }
+    }
+
+    pub fn search(&self, query: String) -> u64 {
+        let id = self.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        let _ = self.jobs.send(CoverJob::Search { query_id: id, query });
+        id
+    }
+
+    pub fn apply(&self, key: &str, url: &str, dir: PathBuf) {
+        let _ = self.jobs.send(CoverJob::Apply {
+            key: key.to_string(),
+            url: url.to_string(),
+            dir,
+        });
+    }
+
+    pub fn try_recv(&self) -> Option<CoverSearchMsg> {
+        self.msgs.try_recv().ok()
+    }
+}
+
+/// Candidatas: una por carátula distinta, con la edición de la que sale.
+fn search_covers(query: &str) -> Result<Vec<CoverCandidate>, String> {
+    let found = spotify_api::search_all(query, 20).map_err(|err| err.to_string())?;
+    let mut out: Vec<CoverCandidate> = Vec::new();
+    for track in &found.tracks {
+        let Some(url) = track.art_url.clone().filter(|url| !url.is_empty()) else {
+            continue;
+        };
+        if out.iter().any(|known| known.url == url) {
+            continue;
+        }
+        out.push(CoverCandidate {
+            url,
+            album: track.album.clone(),
+            artist: track.artists.clone(),
+            title: track.title.clone(),
+        });
+    }
+    for album in &found.albums {
+        let Some(url) = album.cover_url.clone().filter(|url| !url.is_empty()) else {
+            continue;
+        };
+        if out.iter().any(|known| known.url == url) {
+            continue;
+        }
+        out.push(CoverCandidate {
+            url,
+            album: album.title.clone(),
+            artist: album.artist.clone(),
+            title: String::new(),
+        });
+    }
+    out.truncate(12);
+    Ok(out)
+}
+
+/// Descarga la portada elegida y la deja junto a los medios de la biblioteca:
+/// así sobrevive a que la URL del catálogo cambie o desaparezca.
+fn install_cover(
+    dir: &Path,
+    key: &str,
+    url: &str,
+    client: Option<&reqwest::blocking::Client>,
+) -> Result<PathBuf, String> {
+    let client = client.ok_or_else(|| "sin cliente http".to_string())?;
+    let bytes = download(client, url)?;
+    let image = decode_image(&bytes).map_err(|_| "eso no es una imagen".to_string())?;
+    // Se reencoda a PNG: se valida de paso que la imagen es buena y no se
+    // depende del formato que sirviera el CDN.
+    let png = encode_png(&image).ok_or_else(|| "no pude convertir la imagen".to_string())?;
+    std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+    let path = dir.join(format!("portada-{}.png", util::slug(key, 60)));
+    std::fs::write(&path, png).map_err(|err| err.to_string())?;
+    Ok(path)
 }
 
 /// Ruta de caché estable por canción. `jpg` siempre: la imagen se reencoda al
@@ -1253,6 +1442,68 @@ mod tests {
         );
         let art = response.art.expect("sin fallback half-block");
         assert_eq!((art.w, art.h), (24, 12));
+    }
+
+    /// Imagen de un color plano distinto por nombre, para poder distinguirlas.
+    fn solid_image(name: &str, rgb: [u8; 3]) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("spote-{name}-{}.png", std::process::id()));
+        let img = image::RgbImage::from_fn(32, 32, |_, _| image::Rgb(rgb));
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&path, png).unwrap();
+        path
+    }
+
+    fn center_rgb(image: &image::DynamicImage) -> [u8; 3] {
+        let px = image.to_rgb8();
+        let (x, y) = (px.width() / 2, px.height() / 2);
+        let p = px.get_pixel(x, y);
+        [p[0], p[1], p[2]]
+    }
+
+    #[test]
+    fn catalog_cover_wins_over_a_local_thumbnail() {
+        // La local es la miniatura del vídeo (roja); la del catálogo, azul.
+        let local = solid_image("catalog-local", [200, 0, 0]);
+        let remote = solid_image("catalog-remote", [0, 0, 200]);
+        let cache = Arc::new(Mutex::new(ArtCache::default()));
+        let request = ArtRequest {
+            key: "catalog-wins".into(),
+            url: Some(format!("file://{}", remote.display())),
+            local: Some(local.clone()),
+            prefer_url: true,
+            w: 8,
+            h: 4,
+            mode: ArtMode::Plain,
+            kind: ArtKind::Main,
+        };
+        let (_, entry, _) = load_source(&request, None, &cache).expect("sin fuente");
+        assert_eq!(center_rgb(&entry.image), [0, 0, 200], "ganó la local");
+        let _ = std::fs::remove_file(&local);
+        let _ = std::fs::remove_file(&remote);
+    }
+
+    #[test]
+    fn without_preference_the_local_file_goes_first() {
+        let local = solid_image("local-first", [200, 0, 0]);
+        let remote = solid_image("remote-second", [0, 0, 200]);
+        let cache = Arc::new(Mutex::new(ArtCache::default()));
+        let request = ArtRequest {
+            key: "local-wins".into(),
+            url: Some(format!("file://{}", remote.display())),
+            local: Some(local.clone()),
+            prefer_url: false,
+            w: 8,
+            h: 4,
+            mode: ArtMode::Plain,
+            kind: ArtKind::Main,
+        };
+        let (_, entry, _) = load_source(&request, None, &cache).expect("sin fuente");
+        assert_eq!(center_rgb(&entry.image), [200, 0, 0], "no ganó la local");
+        let _ = std::fs::remove_file(&local);
+        let _ = std::fs::remove_file(&remote);
     }
 
     #[test]

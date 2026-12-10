@@ -306,7 +306,7 @@ impl App {
             key,
             url: page.cover_url.clone(),
             local: page.cover_path.clone(),
-            prefer_url: true,
+            prefer_url: page.cover_url.is_some(),
             w,
             h,
             mode: ArtMode::Plain,
@@ -407,7 +407,8 @@ impl App {
                 }
             })
             .collect();
-        self.set_context(entries, page.selected);
+        let label = format!("álbum {}", page.title);
+        self.set_context(entries, page.selected, label);
         self.play_external_track(track);
     }
 
@@ -600,7 +601,7 @@ impl App {
             key,
             url: album.art_url.clone(),
             local: album.art_path.clone(),
-            prefer_url: true,
+            prefer_url: album.art_url.is_some(),
             w,
             h,
             mode: ArtMode::Plain,
