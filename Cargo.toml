@@ -7,7 +7,7 @@ default-members = ["crates/core", "crates/protocol", "crates/server", "crates/tu
 resolver = "2"
 
 [workspace.package]
-version = "0.5.7"
+version = "0.5.8"
 edition = "2021"
 rust-version = "1.82"
 license = "MIT"
