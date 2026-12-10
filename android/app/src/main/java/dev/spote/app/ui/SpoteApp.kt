@@ -89,6 +89,7 @@ import dev.spote.app.logging.ActionLog
 import dev.spote.app.model.Track
 import dev.spote.app.profile.ProfileStore
 import dev.spote.app.rust.coverFor
+import dev.spote.app.ui.components.AppBackground
 import dev.spote.app.ui.components.LocalAlbumNavigation
 import dev.spote.app.ui.components.LocalArtistNavigation
 import dev.spote.app.ui.components.MiniPlayer
