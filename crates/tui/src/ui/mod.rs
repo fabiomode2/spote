@@ -118,41 +118,37 @@ fn draw_frame(app: &mut App, buf: &mut Buffer, area: Rect) {
             && (zen || layout.main.height > 2);
     let fullscreen_viz = app.fullscreen == crate::app::Fullscreen::Viz && viz_fullscreen;
     let black_fullscreen = fullscreen_viz && app.cfg.ui.fx.fullscreen_backdrop == "black";
-    // Zen y `V` sobre negro los tapa el canvas del efecto: el gradiente base no
-    // se llega a ver y era un `mix_oklab` por celda y frame (el gasto más
-    // grande del frame, y la causa de que el efecto perdiera frames).
-    let opaque_viz = zen || black_fullscreen;
 
-    if !opaque_viz {
-        // Con mosaico, el fondo base no debe latir: si cambia cada frame, el
-        // mosaico mezcla contra colores nuevos y la terminal acaba repintando
-        // toda la pantalla a 60 Hz aunque el mosaico avance a 30.
-        let reactive_background = app.cfg.ui.fx.backdrop != "mosaic";
-        background(
-            buf,
-            area,
-            &pal,
-            app.intro,
-            if reactive_background {
-                app.audio.bass
-            } else {
-                0.0
-            },
-            if reactive_background {
-                app.audio.kick_pulse
-            } else {
-                0.0
-            },
-            if reactive_background {
-                app.song_intensity
-            } else {
-                0.0
-            },
-        );
-    }
-    // Mosaico de portada: va detrás de absolutamente todo. Se pinta antes que
-    // los paneles para que estos solo lo dejen entrever con su transparencia.
-    if !opaque_viz && (app.cfg.ui.fx.backdrop == "mosaic" || app.cfg.ui.fx.ambient == "mosaic") {
+    // Con mosaico, el fondo base no debe latir: si cambia cada frame, el
+    // mosaico mezcla contra colores nuevos y la terminal acaba repintando
+    // toda la pantalla a 60 Hz aunque el mosaico avance a 30.
+    let reactive_background = app.cfg.ui.fx.backdrop != "mosaic";
+    background(
+        buf,
+        area,
+        &pal,
+        app.intro,
+        if reactive_background {
+            app.audio.bass
+        } else {
+            0.0
+        },
+        if reactive_background {
+            app.audio.kick_pulse
+        } else {
+            0.0
+        },
+        if reactive_background {
+            app.song_intensity
+        } else {
+            0.0
+        },
+    );
+    // Mosaico de portada: va detrás de absolutamente todo, también del efecto a
+    // pantalla completa. Sin él el zen queda en un degradado plano y el efecto
+    // pierde el fondo de la portada.
+    if !black_fullscreen && (app.cfg.ui.fx.backdrop == "mosaic" || app.cfg.ui.fx.ambient == "mosaic")
+    {
         mosaic::draw(app, buf, area, &pal);
     }
     // Fondo ambiental: un efecto ruidoso (void/neural/glitch/aurora) a baja
@@ -188,10 +184,10 @@ fn draw_frame(app: &mut App, buf: &mut Buffer, area: Rect) {
         let viz_rect = layout.full;
         app.pump_viz(viz_rect.width.max(20), viz_rect.height.max(6), hz, &pal);
         if zen {
-            // Capa opaca sobre toda la pantalla: el gradiente propio del efecto
-            // sustituye al fondo de la UI, que en zen no se pinta. Así no hay
-            // costura entre el efecto y el mosaico (que tampoco se genera).
-            blit_viz_cover(app, buf, viz_rect, 0, 1.0, VIZ_SCALE);
+            // La misma composición que la banda de antes, pero a pantalla
+            // entera: la tinta del efecto al 95 % sobre el fondo y el mosaico,
+            // que se siguen viendo en las celdas vacías. Opaco se veía plano.
+            blit_viz(app, buf, viz_rect, 0, 0.95, 0.0, VIZ_SCALE);
         } else if fullscreen_viz {
             // A pantalla completa manda el fondo propio del efecto: las celdas
             // vacías del canvas llevan el gradiente de la paleta. Si el ajuste
@@ -725,6 +721,14 @@ fn background(
     // Sin señal el borde no se enciende: el color de la fila vale para todas
     // sus celdas y se ahorra el `mix` por celda (era lo más caro del frame).
     let flat = glow < 0.002;
+    // El borde horizontal de la celda solo depende de su columna: se saca una
+    // tabla por frame en vez de un `powf` por celda (mismos píxeles).
+    let edge_x: Vec<f32> = (0..width)
+        .map(|column| {
+            let nx = column as f32 / width.max(1) as f32;
+            ((nx * 2.0 - 1.0).abs()).powf(1.7)
+        })
+        .collect();
     for row in 0..height {
         let y = area.y + row as u16;
         let t = row as f32 / height.max(1) as f32;
@@ -743,8 +747,7 @@ fn background(
         }
         let edge_y = ((t * 2.0 - 1.0).abs()).powf(1.7);
         for (column, cell) in buf.content[range].iter_mut().enumerate() {
-            let nx = column as f32 / width.max(1) as f32;
-            let edge = edge_y.max(((nx * 2.0 - 1.0).abs()).powf(1.7));
+            let edge = edge_y.max(edge_x.get(column).copied().unwrap_or(0.0));
             let lit = mix(base, pal.primary, glow * (0.20 + edge * 0.80));
             let fg = color(lit);
             cell.set_symbol(" ");
@@ -1271,9 +1274,9 @@ mod tests {
         // El canvas mide la pantalla entera. Con la banda del 55 % anclada
         // abajo, la animación se quedaba a media altura y salía achatada.
         assert_eq!((app.viz.output.w, app.viz.output.h), (100, 32));
-        // Todas las filas menos la de la barra de zen las pinta el efecto: el
-        // canvas va opaco (alfa 1) y su color llega tal cual al fondo de la
-        // celda. Antes la animación solo cubría el 55 % de abajo.
+        // La composición es la de siempre (tinta al 95 % sobre el fondo) pero
+        // en todas las filas: el fondo de cada celda sigue siendo el del
+        // mosaico/degradado y la tinta lleva el color del efecto.
         for y in 0..31u16 {
             for x in 0..100u16 {
                 let src = app
@@ -1281,13 +1284,41 @@ mod tests {
                     .output
                     .get(i32::from(x), i32::from(y))
                     .expect("celda del canvas");
+                let under = rgb_of(buf[(x, y)].bg);
                 assert_eq!(
-                    buf[(x, y)].bg,
-                    color(src.fg),
-                    "la celda {x},{y} no la pinta el efecto"
+                    buf[(x, y)].fg,
+                    color(mix(under, src.fg, 0.95 * src.alpha)),
+                    "la celda {x},{y} no lleva la tinta del efecto"
                 );
             }
         }
+    }
+
+    /// El zen se compone sobre el fondo: el efecto pone la tinta, no el fondo.
+    /// Si volviera la capa opaca, cada celda tendría el color del canvas en el
+    /// `bg` y el degradado/mosaico de la portada desaparecería.
+    #[test]
+    fn zen_keeps_the_backdrop_behind_the_effect() {
+        let (app, buf) = zen_frame(80, 24);
+        let mut painted = 0;
+        let mut total = 0;
+        for y in 0..20u16 {
+            for x in 0..80u16 {
+                let src = app
+                    .viz
+                    .output
+                    .get(i32::from(x), i32::from(y))
+                    .expect("celda del canvas");
+                total += 1;
+                if buf[(x, y)].bg != color(src.fg) {
+                    painted += 1;
+                }
+            }
+        }
+        assert!(
+            painted * 10 > total * 9,
+            "el efecto está tapando el fondo: {painted}/{total}"
+        );
     }
 
     #[test]

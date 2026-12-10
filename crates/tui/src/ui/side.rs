@@ -822,10 +822,9 @@ pub(super) fn blit_viz(
     );
 }
 
-/// Copia el canvas del visualizador usando el fondo propio del efecto: cada
-/// celda lleva el color del canvas también en el fondo, así que a pantalla
-/// completa (y en zen, sin `background()` detrás) no queda ni un hueco con el
-/// fondo del frame anterior.
+/// Copia el canvas del visualizador usando el fondo propio del efecto: las
+/// celdas que el efecto deja en blanco llevan el gradiente de la paleta, así
+/// que a pantalla completa no se ve el mosaico detrás de los glifos.
 pub(super) fn blit_viz_cover(
     app: &App,
     buf: &mut Buffer,
@@ -834,7 +833,7 @@ pub(super) fn blit_viz_cover(
     bg_amount: f32,
     scale: u16,
 ) {
-    blit_layer_impl(&app.viz.output, buf, dst, src_y0, 1.0, bg_amount, scale);
+    blit_layer_impl(&app.viz.output, buf, dst, src_y0, 1.0, bg_amount, scale, true);
 }
 
 /// Copia una capa ya renderizada. La usa el fondo ambiental (que vive en un
@@ -848,7 +847,7 @@ pub(super) fn blit_layer(
     bg_amount: f32,
     scale: u16,
 ) {
-    blit_layer_impl(layer, buf, dst, src_y0, fg_amount, bg_amount, scale);
+    blit_layer_impl(layer, buf, dst, src_y0, fg_amount, bg_amount, scale, false);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -860,6 +859,7 @@ fn blit_layer_impl(
     fg_amount: f32,
     bg_amount: f32,
     scale: u16,
+    cover_bg: bool,
 ) {
     if layer.w == 0 || layer.h == 0 {
         return;
@@ -893,11 +893,10 @@ fn blit_layer_impl(
                 _ => (11, 11, 16),
             };
             let fg = mix(under, src.fg, (src.alpha * fg_amount).clamp(0.0, 1.0));
-            // El fondo se pinta también bajo los glifos: si solo se pintara en
-            // las celdas vacías, cada trazo arrastraría el fondo del frame
-            // anterior y el efecto se vería con halos (en zen, sin
-            // `background()` detrás, todavía más).
-            let paint_bg = bg_amount > 0.001;
+            // En modo `cover_bg` solo las celdas vacías pintan fondo: son el
+            // gradiente del efecto. Los glifos conservan el fondo de debajo
+            // para no crear un halo de color alrededor de cada trazo.
+            let paint_bg = bg_amount > 0.001 && (!cover_bg || src.ch == ' ');
             let bg = if paint_bg {
                 mix(under, src.fg, (src.alpha * bg_amount).clamp(0.0, 1.0))
             } else {

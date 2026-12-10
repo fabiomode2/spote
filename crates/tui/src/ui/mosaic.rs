@@ -105,9 +105,10 @@ pub(super) fn draw(app: &mut App, buf: &mut Buffer, area: Rect, pal: &Palette) {
     };
     let (sin, cos) = angle.sin_cos();
     // Opacidad y tinte suben con el golpe: el fondo se enciende a tempo aunque
-    // el ajuste de opacidad esté bajo. El techo evita que tape la interfaz.
-    let alpha = (opacity * (1.0 + beat * 0.55)).clamp(0.05, 0.62);
-    let tint = 0.18 + beat * 0.22;
+    // el ajuste de opacidad esté bajo. El pulso es corto y suave (un 35 %): con
+    // más se veía como un estrobo, no como música.
+    let alpha = (opacity * (1.0 + beat * 0.35)).clamp(0.05, 0.55);
+    let tint = 0.18 + beat * 0.15;
     let width = area_buf.width as usize;
     let tinted_primary = pal.primary;
 
@@ -194,7 +195,7 @@ pub(super) fn draw(app: &mut App, buf: &mut Buffer, area: Rect, pal: &Palette) {
             // Además de la opacidad, el color se levanta en el golpe: es lo
             // que hace que el pulso se lea como un destello y no como un
             // cambio de transparencia.
-            let lift = 1.0 + beat * 0.18;
+            let lift = 1.0 + beat * 0.12;
             let fg = mix(under, scale(fg, lift), alpha);
             let bg = mix(under, scale(bg, lift), alpha);
             let mut glyph = [0u8; 4];
