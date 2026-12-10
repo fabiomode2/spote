@@ -1193,8 +1193,14 @@ mod tests {
     #[test]
     fn user_queue_keeps_its_place_above_the_default_one() {
         let (mut app, _lock) = context_app("queue-user");
-        app.queue_track(app.play_context[3].track.clone(), None);
-        app.queue_track(app.play_context[4].track.clone(), None);
+        // Directo a la cola: `queue_track` solo encola lo que tiene fichero,
+        // pista de origen o streaming, y en la CI no hay ni yt-dlp ni mpv.
+        for index in [3, 4] {
+            app.queue.push(crate::app::QueueEntry {
+                track: app.play_context[index].track.clone(),
+                path: None,
+            });
+        }
         // Lo encolado no vuelve a salir en la cola por defecto.
         let upcoming = app.default_queue_indices();
         assert!(!upcoming.contains(&3) && !upcoming.contains(&4), "{upcoming:?}");
