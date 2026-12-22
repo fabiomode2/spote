@@ -9,18 +9,23 @@
 
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
 
-use crate::audio::{Analyzer, AudioFrame};
+// `RATE` y `HOP` se importan del analizador en vez de duplicarlos con un
+// comentario "coincide con": si allí cambian, aquí deja de compilar.
+use crate::audio::{Analyzer, AudioFrame, HOP, RATE};
 
-/// Muestreo de decodificación (mono, s16le). Coincide con `audio::RATE`.
-const RATE: u32 = 22_050;
-/// HOP interno del analizador: 512 muestras ≈ 23.2 ms.
-const HOP: usize = 512;
 /// 11 frames ≈ 255 ms → unas 4 muestras por segundo.
 const FRAMES_PER_BUCKET: usize = 11;
+/// Tope base del análisis de un fichero, más un margen por segundo de audio ya
+/// decodificado (ver `DECODE_MS_PER_AUDIO_SEC`).
+const DECODE_TIMEOUT_BASE: Duration = Duration::from_secs(30);
+/// 50 ms de margen por segundo de audio ≈ 20× tiempo real: un ffmpeg colgado no
+/// bloquea al llamante para siempre y un directo de 3 h conserva holgura.
+const DECODE_MS_PER_AUDIO_SEC: u64 = 50;
 /// Muestras que cubre un bucket.
 const SAMPLES_PER_BUCKET: usize = HOP * FRAMES_PER_BUCKET;
 /// Separación entre buckets en milisegundos (aproximada; los buckets reales
@@ -206,7 +211,7 @@ pub fn analyze_file(path: &Path) -> Result<SongMap> {
     if path.as_os_str().is_empty() {
         bail!("ruta de audio vacía");
     }
-    let mut child = Command::new("ffmpeg")
+    let child = Command::new("ffmpeg")
         .args(["-nostdin", "-hide_banner", "-v", "error", "-i"])
         .arg(path)
         .args([
@@ -228,10 +233,22 @@ pub fn analyze_file(path: &Path) -> Result<SongMap> {
         .spawn()
         .with_context(|| format!("no se pudo lanzar ffmpeg ({})", path.display()))?;
 
-    let mut stdout = child.stdout.take().context("ffmpeg sin stdout")?;
+    // Guard: cualquier `?` de aquí abajo (stdout ausente, lectura fallida)
+    // dejaba antes el ffmpeg vivo con un pipe sin lector y, al morir, de zombi
+    // porque nadie hacía `wait`.
+    let mut guard = ChildGuard {
+        child,
+        reaped: false,
+    };
+    let mut stdout = guard
+        .child_mut()
+        .stdout
+        .take()
+        .context("ffmpeg sin stdout")?;
     // ffmpeg escribe poco por stderr, pero si el fichero está roto puede soltar
     // bastante: se drena en paralelo para no bloquear el pipe.
-    let stderr = child
+    let stderr = guard
+        .child_mut()
         .stderr
         .take()
         .map(|stderr| std::thread::spawn(move || drain(stderr)));
@@ -240,6 +257,7 @@ pub fn analyze_file(path: &Path) -> Result<SongMap> {
     let mut decoder = PcmDecoder::default();
     let mut buffer = [0u8; 16 * 1024];
     let mut total: u64 = 0;
+    let started = Instant::now();
     loop {
         let read = stdout
             .read(&mut buffer)
@@ -250,9 +268,23 @@ pub fn analyze_file(path: &Path) -> Result<SongMap> {
         let samples = decoder.push(&buffer[..read]);
         total += samples.len() as u64;
         collector.push(samples);
+        // Presupuesto proporcional al audio ya decodificado (≈20× tiempo real):
+        // un ffmpeg atascado con un fichero raro no bloquea al llamante para
+        // siempre, y un directo de 3 h conserva margen de sobra.
+        let audio_ms = total.saturating_mul(1000) / u64::from(RATE);
+        let budget =
+            DECODE_TIMEOUT_BASE + Duration::from_millis(audio_ms * DECODE_MS_PER_AUDIO_SEC);
+        if started.elapsed() > budget {
+            return Err(anyhow!(
+                "ffmpeg llevaba {:?} decodificando {} ({:.0} s de audio); se aborta",
+                started.elapsed(),
+                path.display(),
+                audio_ms as f64 / 1000.0
+            ));
+        }
     }
 
-    let status = child.wait().context("ffmpeg no terminó")?;
+    let status = guard.wait().context("ffmpeg no terminó")?;
     let detail = stderr
         .and_then(|handle| handle.join().ok())
         .unwrap_or_default();
@@ -272,6 +304,36 @@ pub fn analyze_file(path: &Path) -> Result<SongMap> {
         bail!("ffmpeg no devolvió audio para {}", path.display());
     }
     Ok(collector.finish(total))
+}
+
+/// Hijo de `ffmpeg` que **siempre** se mata y se recolecta al salir, aunque el
+/// análisis aborte a medias por un `?`.
+struct ChildGuard {
+    child: Child,
+    reaped: bool,
+}
+
+impl ChildGuard {
+    fn child_mut(&mut self) -> &mut Child {
+        &mut self.child
+    }
+
+    /// Espera al hijo y marca que ya está recolectado para que `Drop` no repita.
+    fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        let status = self.child.wait();
+        self.reaped = status.is_ok();
+        status
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.reaped {
+            return;
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 /// Análisis puro sobre muestras mono ya decodificadas a 22050 Hz (-1..1).

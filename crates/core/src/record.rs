@@ -318,19 +318,29 @@ fn measure_peak(path: &Path) -> Result<f64> {
 }
 
 /// Duración real del fichero, en segundos.
+///
+/// Con `run_with_timeout`: un ffprobe colgado (fichero corrupto, montaje de
+/// red caído) dejaba al comando `record` esperando sin límite y sin mensaje.
 pub fn probe_duration(path: &Path) -> Option<f64> {
-    let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=nw=1:nk=1",
-        ])
-        .arg(path)
-        .output()
-        .ok()?;
+    let args = vec![
+        "-v".to_string(),
+        "error".to_string(),
+        "-show_entries".to_string(),
+        "format=duration".to_string(),
+        "-of".to_string(),
+        "default=nw=1:nk=1".to_string(),
+        path.to_string_lossy().into_owned(),
+    ];
+    let output = crate::stream::run_with_timeout(
+        "ffprobe",
+        &args,
+        std::time::Duration::from_secs(10),
+        None,
+    )
+    .ok()?;
+    if output.timed_out || !output.status.success() {
+        return None;
+    }
     String::from_utf8_lossy(&output.stdout).trim().parse().ok()
 }
 

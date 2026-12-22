@@ -21,9 +21,17 @@ use rustfft::FftPlanner;
 
 pub const BANDS: usize = 64;
 pub const WAVE: usize = 256;
-const RATE: u32 = 22_050;
+/// Muestreo de decodificación (mono, s16le). `audio_map` lo importa de aquí:
+/// duplicarlo con un "coincide con" dejaba que se desincronizaran en silencio.
+pub const RATE: u32 = 22_050;
 const WINDOW: usize = 2048;
-const HOP: usize = 512;
+/// HOP interno del analizador: 512 muestras ≈ 23.2 ms. También público para
+/// que `audio_map` calcule los buckets con el mismo valor.
+pub const HOP: usize = 512;
+/// Chunks que se acumulan como mucho en la cola propia del worker. Sin tope se
+/// drenaba el canal entero en un `VecDeque`: un podcast de 3 h se comía ~475 MB
+/// de RAM. Al llenarse se deja de drenar y el lector bloquea (pacing intacto).
+const MAX_QUEUED_CHUNKS: usize = 64;
 const MIN_HZ: f32 = 40.0;
 const MAX_HZ: f32 = 16_000.0;
 
@@ -332,9 +340,8 @@ impl Analyzer {
         let taus = [0.34f32, 0.28, 0.20, 0.42];
         let thresholds = [1.30f32, 1.34, 1.42, 1.18];
         for i in 0..4 {
-            let level = groups[i] * self.params_sensitivity();
-            self.group_baseline[i] +=
-                (level - self.group_baseline[i]) * (1.0 - (-dt / 0.45).exp());
+            let level = groups[i];
+            self.group_baseline[i] += (level - self.group_baseline[i]) * (1.0 - (-dt / 0.45).exp());
             self.group_cooldown[i] = (self.group_cooldown[i] - dt).max(0.0);
             let above = level > self.group_baseline[i] * thresholds[i] + 0.015;
             let loud_enough = level > 0.05;
@@ -387,13 +394,6 @@ impl Analyzer {
         } else {
             self.beat_pulse *= (-dt / 0.22).exp();
         }
-        let _ = self.rate;
-    }
-}
-
-impl Analyzer {
-    fn params_sensitivity(&self) -> f32 {
-        1.0
     }
 }
 
@@ -527,8 +527,13 @@ fn worker(rx: Receiver<Cmd>, shared: Arc<RwLock<AudioFrame>>, active: Arc<Atomic
 
         // 2. Muestras.
         if let Some(src) = source.as_mut() {
-            while let Ok(chunk) = src.chunks.try_recv() {
-                queued.push_back(chunk);
+            // Hasta el tope: si se vaciara el canal entero no habría contrapresión
+            // y la cola crecería sin límite mientras el pacing la frena.
+            while queued.len() < MAX_QUEUED_CHUNKS {
+                match src.chunks.try_recv() {
+                    Ok(chunk) => queued.push_back(chunk),
+                    Err(_) => break,
+                }
             }
             // Ritmo real: no consumir más audio del que ha pasado en el reloj.
             if src.paced {

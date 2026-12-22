@@ -29,6 +29,16 @@ const YTDLP_SEARCH_TIMEOUT: Duration = Duration::from_secs(45);
 /// una conexión lenta cabe de sobra), pero finito: el worker es único y un
 /// yt-dlp colgado dejaba sin descargas al resto de la sesión.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Margen entre el `SIGTERM` y el `SIGKILL` al grupo cuando el vigilante da la
+/// descarga por colgada.
+const WATCHDOG_KILL_GRACE: Duration = Duration::from_secs(5);
+/// Mínimo de bytes por segundo de audio para aceptar el fichero descargado.
+/// Deliberadamente bajo (16 kbps, la mitad de un opus pobre): solo descarta lo
+/// truncado, sin rechazar pistas cuyo metadato de duración viene inflado.
+const MIN_BYTES_PER_AUDIO_SEC: u64 = 2_000;
+/// Tope de `ffprobe` por fichero al ingerir: leer tags locales es inmediato y
+/// sin tope un ffprobe colgado bloqueaba toda la ingesta.
+const FFPROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct SearchItem {
@@ -260,10 +270,17 @@ impl Downloader {
         });
     }
 
-    pub fn download(&self, key: &str, source: DownloadSource, out: PathBuf) {
+    /// Encola una descarga directa. Devuelve `false` si ya había una en vuelo
+    /// para esa clave: antes se descartaba en silencio y quien llamaba se
+    /// quedaba esperando un `Done` que nunca llegaba.
+    pub fn download(&self, key: &str, source: DownloadSource, out: PathBuf) -> bool {
         let key = key.to_string();
         if !begin_job(&self.inflight, &key) {
-            return;
+            // Aquí **no** se emite `Failed`: el mismo camino sirve al prefetch
+            // de fondo, donde un fallo por duplicado sería ruido en la UI. El
+            // llamante que sí puede reaccionar tiene el `false` y `is_busy`.
+            tracing::debug!("downloader: descarga de {key} ya en curso; se descarta el duplicado");
+            return false;
         }
         if self
             .tx
@@ -275,7 +292,17 @@ impl Downloader {
             .is_err()
         {
             finish_job(&self.inflight, &key);
+            return false;
         }
+        true
+    }
+
+    /// `true` si ya hay una descarga directa en vuelo para esa clave.
+    pub fn is_busy(&self, key: &str) -> bool {
+        self.inflight
+            .lock()
+            .map(|keys| keys.contains(key))
+            .unwrap_or(false)
     }
 
     /// Resuelve contra yt-dlp con matching estricto y descarga la mejor fuente.
@@ -399,7 +426,9 @@ fn worker(
             Job::Download { key, source, out } => {
                 emit_progress(&events, &key, DownloadStage::Resolving, 0.0);
                 let done_key = key.clone();
-                match download(&key, &source, &out, &events, &children) {
+                // Un `Download` no trae duración: sin ella solo se exige que el
+                // fichero no esté vacío.
+                match download(&key, &source, &out, None, &events, &children) {
                     Ok(path) => {
                         emit_progress(&events, &key, DownloadStage::Done, 100.0);
                         let _ = events.send(DownloadEvent::Done { key, path });
@@ -440,7 +469,16 @@ fn worker(
                                 // debe reanudarlo ni heredar la portada.
                                 remove_download_artifacts(&download_target(&out, &key));
                             }
-                            match download(&key, &source, &out, &events, &children) {
+                            // `Resolve` sí conoce la duración del catálogo: sirve
+                            // para detectar descargas truncadas.
+                            match download(
+                                &key,
+                                &source,
+                                &out,
+                                Some(duration_ms),
+                                &events,
+                                &children,
+                            ) {
                                 Ok(path) => return Ok(path),
                                 Err(err) => last_error = Some(err),
                             }
@@ -699,6 +737,7 @@ fn download(
     key: &str,
     source: &DownloadSource,
     out_dir: &Path,
+    duration_ms: Option<u64>,
     events: &Sender<DownloadEvent>,
     children: &Arc<Mutex<Vec<u32>>>,
 ) -> Result<PathBuf> {
@@ -748,6 +787,14 @@ fn download(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Grupo propio: yt-dlp lanza `ffmpeg` como nieto y sin grupo el vigilante
+    // (o `kill_all`) solo mataba al padre, con el nieto terminando de escribir
+    // el `.opus` que el llamador ya daba por muerto.
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
 
     let mut child: Child = command.spawn().context("no se pudo ejecutar yt-dlp")?;
     let child_id = child.id();
@@ -770,10 +817,14 @@ fn download(
                     }
                     std::thread::sleep(Duration::from_millis(500));
                 }
-                let _ = Command::new("kill")
-                    .arg("-TERM")
-                    .arg(child_id.to_string())
-                    .status();
+                // Grupo entero (ver `process_group(0)` arriba). Si el nieto
+                // ignora `SIGTERM`, se escala a `SIGKILL` para que el bucle de
+                // lectura reciba EOF y el worker no quede atascado.
+                crate::stream::group_terminate(child_id);
+                std::thread::sleep(WATCHDOG_KILL_GRACE);
+                if !done.load(Ordering::Relaxed) {
+                    crate::stream::group_kill(child_id);
+                }
             })
             .ok()
     };
@@ -855,23 +906,58 @@ fn download(
     }
 
     // yt-dlp puede dejar .opus, .webm o .m4a si la conversión no aplica.
+    let mut rejected: Option<String> = None;
     for ext in ["opus", "ogg", "webm", "m4a", "mp3"] {
         let candidate = target.with_extension(ext);
-        if candidate.exists() {
-            // `--write-thumbnail` puede dejar jpg/png/webp según el origen.
-            if ["jpg", "png", "webp"]
-                .iter()
-                .any(|ext| target.with_extension(ext).exists())
-            {
-                reporter.report(DownloadStage::Cover, 100.0);
-            }
-            return Ok(candidate);
+        if !candidate.exists() {
+            continue;
         }
+        // `exists()` no basta: un `.part` promovido a destino o un ffmpeg que
+        // murió a mitad dejan un fichero que existe y no es audio. Se prueba el
+        // siguiente formato antes de darlo por bueno.
+        if let Err(err) = check_download_size(&candidate, duration_ms) {
+            rejected = Some(err.to_string());
+            continue;
+        }
+        // `--write-thumbnail` puede dejar jpg/png/webp según el origen.
+        if ["jpg", "png", "webp"]
+            .iter()
+            .any(|ext| target.with_extension(ext).exists())
+        {
+            reporter.report(DownloadStage::Cover, 100.0);
+        }
+        return Ok(candidate);
+    }
+    if let Some(reason) = rejected {
+        return Err(anyhow!("{reason}"));
     }
     Err(anyhow!(
         "yt-dlp terminó pero no encuentro el fichero en {}",
         target.display()
     ))
+}
+
+/// Rechaza un descargado vacío o imposible para su duración. Sin esto, un
+/// fichero de 0 bytes o truncado se servía como pista buena y sonaba a silencio.
+fn check_download_size(path: &Path, duration_ms: Option<u64>) -> Result<()> {
+    let size = std::fs::metadata(path)
+        .with_context(|| format!("sin metadatos de {}", path.display()))?
+        .len();
+    if size == 0 {
+        return Err(anyhow!("yt-dlp dejó {} vacío", path.display()));
+    }
+    let Some(ms) = duration_ms.filter(|ms| *ms > 0) else {
+        return Ok(());
+    };
+    let expected = ms.saturating_mul(MIN_BYTES_PER_AUDIO_SEC) / 1000;
+    if size < expected {
+        return Err(anyhow!(
+            "{} tiene {size} bytes y se esperaban al menos {expected} para {:.1} min de audio",
+            path.display(),
+            ms as f64 / 60_000.0
+        ));
+    }
+    Ok(())
 }
 
 fn last_lines(text: &str, count: usize) -> String {
@@ -900,7 +986,16 @@ pub fn ingest_dir(lib: &mut Library, dir: &Path, copy_to: &Path) -> Result<Inges
     collect_audio(dir, &mut files, 0)?;
 
     for file in files {
-        let tags = ffprobe_tags(&file).unwrap_or_default();
+        // Un ffprobe que falla o se cuelga no puede reventar la ingesta entera:
+        // se anota en el informe (antes se descartaba en silencio) y se siguen
+        // usando `manifest.jsonl` y el nombre del fichero como hasta ahora.
+        let tags = match ffprobe_tags(&file) {
+            Ok(tags) => tags,
+            Err(err) => {
+                report.errors.push(format!("{}: {err}", file.display()));
+                Tags::default()
+            }
+        };
         let stem = file
             .file_stem()
             .and_then(|s| s.to_str())
@@ -1061,21 +1156,35 @@ struct Tags {
     duration_ms: Option<u64>,
 }
 
-fn ffprobe_tags(path: &Path) -> Option<Tags> {
-    let output = Command::new("ffprobe")
-        .args([
-            "-v",
-            "quiet",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-        ])
-        .arg(path)
-        .output()
-        .ok()?;
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
-    let format = value.get("format")?;
+/// Lee tags con `ffprobe`. Con tope y error explícito: `Command::output()` sin
+/// timeout dejaba la ingesta entera bloqueada por un ffprobe colgado, y el
+/// `unwrap_or_default` del llamante lo disfrazaba de "fichero sin tags".
+fn ffprobe_tags(path: &Path) -> Result<Tags> {
+    let args = vec![
+        "-v".to_string(),
+        "quiet".to_string(),
+        "-print_format".to_string(),
+        "json".to_string(),
+        "-show_format".to_string(),
+        "-show_streams".to_string(),
+        path.to_string_lossy().into_owned(),
+    ];
+    let output = crate::stream::run_with_timeout("ffprobe", &args, FFPROBE_TIMEOUT, None)
+        .with_context(|| format!("no se pudo analizar {}", path.display()))?;
+    if output.timed_out {
+        return Err(anyhow!(
+            "ffprobe no terminó en {} s",
+            FFPROBE_TIMEOUT.as_secs()
+        ));
+    }
+    if !output.status.success() {
+        return Err(anyhow!("ffprobe falló con {}", output.status));
+    }
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .with_context(|| format!("ffprobe devolvió JSON inválido ({})", path.display()))?;
+    let format = value
+        .get("format")
+        .with_context(|| format!("ffprobe no describió el formato ({})", path.display()))?;
     // En Ogg/Opus los tags viven en el stream, no en el formato: se combinan
     // ambas fuentes quedándose con lo primero que aparezca.
     let mut maps: Vec<serde_json::Map<String, serde_json::Value>> = Vec::new();
@@ -1103,7 +1212,7 @@ fn ffprobe_tags(path: &Path) -> Option<Tags> {
         }
         None
     };
-    Some(Tags {
+    Ok(Tags {
         title: get("title"),
         artist: get("artist").or_else(|| get("album_artist")),
         album: get("album"),
@@ -1288,6 +1397,24 @@ mod tests {
         assert!(!target.with_extension("webm").exists());
         assert!(!target.with_extension("jpg").exists());
         assert!(dir.path().join("otra.opus").exists());
+    }
+
+    #[test]
+    fn rejects_empty_or_truncated_downloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("track.opus");
+        std::fs::write(&path, b"").unwrap();
+        assert!(
+            check_download_size(&path, None).is_err(),
+            "un fichero de 0 bytes no es una pista"
+        );
+        // 90 s a 16 kbps son ~180 KB: muy por debajo, la descarga está truncada.
+        std::fs::write(&path, vec![0u8; 1_000]).unwrap();
+        assert!(check_download_size(&path, Some(90_000)).is_err());
+        std::fs::write(&path, vec![0u8; 400_000]).unwrap();
+        assert!(check_download_size(&path, Some(90_000)).is_ok());
+        // Sin duración solo se puede exigir que no esté vacío.
+        assert!(check_download_size(&path, None).is_ok());
     }
 
     #[test]

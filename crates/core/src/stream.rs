@@ -59,6 +59,10 @@ const CACHE_TTL: Duration = Duration::from_secs(25 * 60);
 const EXPIRY_MARGIN: Duration = Duration::from_secs(5 * 60);
 /// Cadencia del sondeo de `Child::try_wait`.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+/// Espera máxima a los hilos que drenan los pipes una vez el hijo ya murió.
+/// Un nieto (`ffmpeg`) que ignore `SIGTERM` retiene el pipe y `join()` no
+/// vuelve nunca: el único worker de streaming quedaba colgado.
+const READER_DEADLINE: Duration = Duration::from_secs(3);
 /// Prefetch aparcados como máximo; los más viejos se descartan.
 const MAX_DEFERRED: usize = 2;
 /// Resultados que se piden a cada variante de búsqueda.
@@ -1875,25 +1879,53 @@ pub(crate) fn run_ytdlp(
     Ok(output)
 }
 
-/// Ejecuta un proceso con timeout/cancelación y captura stdout/stderr sin
-/// bloquear los pipes. Si expira o lo sustituye otra pista se mata y se espera:
-/// no quedan hijos zombie.
 /// Mata el proceso y **todo su grupo** (yt-dlp + ffmpeg). Sin grupo propio,
 /// `kill()` solo alcanzaba al padre y el nieto seguía escribiendo el fichero.
 fn kill_tree(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        if let Ok(pid) = i32::try_from(child.id()) {
-            // Negativo = grupo entero; si el grupo ya no existe, `kill` falla y
-            // el `child.kill()` de abajo sigue cubriendo al padre.
-            unsafe {
-                libc::kill(-pid, libc::SIGTERM);
-            }
-        }
-    }
+    group_terminate(child.id());
     let _ = child.kill();
 }
 
+/// `SIGTERM` al grupo del proceso. Se comparte con el `Downloader`, que lanza
+/// el mismo yt-dlp con `process_group(0)`.
+pub(crate) fn group_terminate(pid: u32) {
+    group_signal(pid, Signal::Term);
+}
+
+/// `SIGKILL` al grupo: escalada para un nieto que ignora `SIGTERM` y deja el
+/// pipe abierto (o sigue escribiendo el fichero) para siempre.
+pub(crate) fn group_kill(pid: u32) {
+    group_signal(pid, Signal::Kill);
+}
+
+enum Signal {
+    Term,
+    Kill,
+}
+
+fn group_signal(pid: u32, signal: Signal) {
+    #[cfg(unix)]
+    {
+        if let Ok(pid) = i32::try_from(pid) {
+            // Negativo = grupo entero; si el grupo ya no existe, `kill` falla.
+            let signal = match signal {
+                Signal::Term => libc::SIGTERM,
+                Signal::Kill => libc::SIGKILL,
+            };
+            unsafe {
+                libc::kill(-pid, signal);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (pid, signal);
+    }
+}
+
+/// Ejecuta un proceso con timeout/cancelación y captura stdout/stderr sin
+/// bloquear los pipes. Si expira o lo sustituye otra pista se mata y se espera:
+/// no quedan hijos zombie.
 pub(crate) fn run_with_timeout(
     bin: &str,
     args: &[String],
@@ -1928,8 +1960,8 @@ pub(crate) fn run_with_timeout(
         let _ = child.wait();
         return Err(anyhow!("{bin} no expone stderr"));
     };
-    let stdout_reader = thread::spawn(move || read_pipe(stdout));
-    let stderr_reader = thread::spawn(move || read_pipe(stderr));
+    let (stdout_rx, stdout_reader) = spawn_pipe_reader(stdout);
+    let (stderr_rx, stderr_reader) = spawn_pipe_reader(stderr);
 
     let started = Instant::now();
     let mut timed_out = false;
@@ -1962,8 +1994,8 @@ pub(crate) fn run_with_timeout(
         }
     };
 
-    let stdout = stdout_reader.join().unwrap_or_default();
-    let stderr = stderr_reader.join().unwrap_or_default();
+    let stdout = collect_pipe(&stdout_rx, stdout_reader, "stdout", bin, child.id())?;
+    let stderr = collect_pipe(&stderr_rx, stderr_reader, "stderr", bin, child.id())?;
 
     Ok(CommandOutput {
         status,
@@ -1972,6 +2004,80 @@ pub(crate) fn run_with_timeout(
         timed_out,
         cancelled,
     })
+}
+
+/// Lanza un hilo que drena el pipe y **entrega los bytes por canal** en vez de
+/// por el valor de retorno: así se puede esperar con deadline, cosa imposible
+/// con `join()`, que no vuelve nunca si el otro extremo del pipe sigue abierto.
+fn spawn_pipe_reader(
+    pipe: impl Read + Send + 'static,
+) -> (Receiver<Vec<u8>>, thread::JoinHandle<()>) {
+    let (tx, rx) = mpsc::channel();
+    let handle = thread::spawn(move || {
+        // Si el receptor ya no está (timeout), el `send` falla y se descarta.
+        let _ = tx.send(read_pipe(pipe));
+    });
+    (rx, handle)
+}
+
+/// Recoge lo que devolvió un lector con deadline. Un nieto que ignora
+/// `SIGTERM` retiene el pipe y deja el hilo bloqueado en `read_to_end`: se
+/// escala a `SIGKILL` sobre el grupo y se informa del timeout, porque esperar
+/// aquí colgaba al único worker de streaming para siempre.
+fn collect_pipe(
+    rx: &Receiver<Vec<u8>>,
+    handle: thread::JoinHandle<()>,
+    stream: &str,
+    bin: &str,
+    pid: u32,
+) -> Result<Vec<u8>> {
+    match rx.recv_timeout(READER_DEADLINE) {
+        Ok(bytes) => {
+            let _ = handle.join();
+            Ok(bytes)
+        }
+        // Canal cerrado sin datos = el hilo lector murió. Antes se convertía en
+        // "yt-dlp no devolvió ninguna URL", que culpaba al binario de un panic
+        // nuestro y escondía la causa.
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let reason = handle
+                .join()
+                .err()
+                .as_deref()
+                .map(panic_text)
+                .unwrap_or_else(|| "terminó sin entregar datos".to_string());
+            tracing::error!("stream: el hilo que leía {stream} de {bin} {reason}");
+            Err(failure(
+                FailureKind::Other,
+                format!("el hilo que leía {stream} de {bin} {reason}"),
+            ))
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            group_kill(pid);
+            tracing::error!(
+                "stream: {bin} dejó un proceso reteniendo {stream} más de {} s; grupo {pid} terminado con SIGKILL",
+                READER_DEADLINE.as_secs()
+            );
+            Err(failure(
+                FailureKind::Timeout,
+                format!(
+                    "{bin} dejó un proceso reteniendo {stream} más de {} s",
+                    READER_DEADLINE.as_secs()
+                ),
+            ))
+        }
+    }
+}
+
+/// Texto del payload con el que un hilo panicó (`Box<dyn Any + Send>`).
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        return (*text).to_string();
+    }
+    if let Some(text) = payload.downcast_ref::<String>() {
+        return text.clone();
+    }
+    "panic sin mensaje".to_string()
 }
 
 pub(crate) struct CommandOutput {
@@ -3020,6 +3126,28 @@ mod tests {
             started.elapsed() < Duration::from_secs(2),
             "la cancelación debe ser inmediata, no esperar al timeout"
         );
+    }
+
+    /// Regresión: con `join()` a secas, un pipe que nunca cierra (el nieto que
+    /// ignora `SIGTERM`) colgaba al worker para siempre.
+    #[cfg(unix)]
+    #[test]
+    fn reader_deadline_gives_up_on_a_pipe_that_never_closes() {
+        use std::os::unix::net::UnixStream;
+        let (reader, keeps_open) = UnixStream::pair().unwrap();
+        let (rx, handle) = spawn_pipe_reader(reader);
+
+        let started = Instant::now();
+        // `u32::MAX` no es un pid válido: el `SIGKILL` de la escalada no se
+        // envía a ningún grupo (y nunca al del propio test).
+        let result = collect_pipe(&rx, handle, "stdout", "yt-dlp", u32::MAX);
+
+        assert!(
+            started.elapsed() >= READER_DEADLINE,
+            "debe esperar el deadline antes de rendirse"
+        );
+        assert!(result.is_err(), "el timeout se informa como error");
+        drop(keeps_open);
     }
 
     #[test]
