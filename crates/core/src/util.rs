@@ -1,7 +1,7 @@
 //! Utilidades compartidas: rutas, formato de tiempo, normalización y claves.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha1::{Digest, Sha1};
 
@@ -230,6 +230,19 @@ pub fn human_bytes(bytes: u64) -> String {
 pub fn duration_hms(ms: u64) -> String {
     let total = ms / 1000;
     format!("{}h {:02}m", total / 3600, (total % 3600) / 60)
+}
+
+/// Reloj del cliente en ms desde epoch.
+///
+/// Vive aquí y no en cada crate porque la TUI, el cliente social y los
+/// trabajos de Spotify necesitan la misma marca de tiempo para cuadrar con el
+/// servidor; con tres copias, un cambio de unidad o de época se arreglaba en
+/// una y las otras dos se quedaban mintiendo.
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 pub fn elapsed(start: std::time::Instant) -> Duration {

@@ -704,7 +704,7 @@ pub(crate) fn validate_text<'a>(
     if value.chars().count() > max_chars {
         return Err(AppError::BadRequest(format!("{field} too long")));
     }
-    if value.chars().any(char::is_control) || value.chars().any(is_deceptive_format) {
+    if has_terminal_hazards(value) {
         return Err(AppError::BadRequest(format!(
             "{field} contains control characters"
         )));
@@ -715,11 +715,28 @@ pub(crate) fn validate_text<'a>(
 /// Caracteres de formato invisibles (bidi y zero-width): `is_control()` solo
 /// cubre `Cc`, así que un `U+202E` pasaba y permitía invertir el orden de
 /// lectura de un nombre o de un mensaje en la terminal.
+///
+/// `U+200C` (ZWNJ) y `U+200D` (ZWJ) se dejan pasar a propósito: son necesarios
+/// para escribir persa/índico y para los emoji compuestos (`🧑‍🎤`), y no
+/// reordenan texto. Rechazarlos convertía un título legítimo en un 400.
 fn is_deceptive_format(ch: char) -> bool {
     matches!(
         ch,
-        '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+        '\u{200b}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
     )
+}
+
+/// Predicado único para todo lo que se dibuja en una terminal. Existía
+/// duplicado y las dos copias divergieron: los metadatos de pista solo
+/// filtraban `Cc`, así que un invitado podía colar un `U+202E` en
+/// `track.artist` y darle la vuelta al orden de lectura en la pantalla del host.
+fn has_terminal_hazards(value: &str) -> bool {
+    value.chars().any(char::is_control) || value.chars().any(is_deceptive_format)
 }
 
 pub(crate) fn validate_optional_text(
@@ -734,7 +751,7 @@ pub(crate) fn validate_optional_text(
         if value.chars().count() > max_chars {
             return Err(AppError::BadRequest(format!("{field} too long")));
         }
-        if value.chars().any(char::is_control) {
+        if has_terminal_hazards(value) {
             return Err(AppError::BadRequest(format!(
                 "{field} contains control characters"
             )));
@@ -786,4 +803,42 @@ pub(crate) fn validate_optional_url(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+
+    /// `track.artist` se pinta tal cual en la terminal del host: un RLO
+    /// (`U+202E`) sin filtrar invierte el orden de lectura de la pista entera.
+    #[test]
+    fn track_metadata_rejects_bidi_override() {
+        let track = TrackRef {
+            key: "isrc:X".to_string(),
+            title: "Title".to_string(),
+            artist: "Artist\u{202e}".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_track(&track)
+                .expect_err("RLO en el artista")
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    /// Un emoji compuesto (`🧑‍🎤` = 🧑 + ZWJ + 🎤) y un nombre en persa con ZWNJ
+    /// son metadatos legítimos: el filtro corta el reordenado bidi, no el
+    /// formato invisible que necesita la escritura normal.
+    #[test]
+    fn track_metadata_allows_zwj_and_zwnj() {
+        let track = TrackRef {
+            key: "isrc:Y".to_string(),
+            title: "🧑‍🎤 en directo".to_string(),
+            artist: "خواننده\u{200c}ها".to_string(),
+            ..Default::default()
+        };
+        assert!(validate_track(&track).is_ok(), "el formato legítimo no pasa");
+    }
 }

@@ -2,7 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -320,6 +320,9 @@ impl Library {
             );
             CREATE INDEX IF NOT EXISTS idx_track_artist ON track(artist);
             CREATE INDEX IF NOT EXISTS idx_track_added ON track(added_at DESC);
+            -- `clear_shared_art` se une consigo misma por `art_url`; sin este
+            -- índice cada arranque recorría la tabla entera por fila.
+            CREATE INDEX IF NOT EXISTS idx_track_art_url ON track(art_url);
             CREATE INDEX IF NOT EXISTS idx_source_status ON source(status);
             CREATE INDEX IF NOT EXISTS idx_play_event_ts ON play_event(ts);
             CREATE INDEX IF NOT EXISTS idx_play_event_track ON play_event(track_id);
@@ -336,7 +339,15 @@ impl Library {
               INSERT INTO track_fts(track_fts, rowid, title, artist, album)
               VALUES ('delete', old.id, old.title, old.artist, coalesce(old.album, ''));
             END;
-            CREATE TRIGGER IF NOT EXISTS track_au AFTER UPDATE ON track BEGIN
+            -- `IF NOT EXISTS` no actualiza un trigger ya creado, así que se
+            -- borra antes: en bases antiguas quedaba el `AFTER UPDATE` sin `OF`,
+            -- que reescribía el índice FTS entero al cambiar el favorito, la
+            -- carátula o el ocultado. `OF title, artist, album` cubre las tres
+            -- únicas columnas indexadas (el upsert de metadatos y
+            -- `clear_imported_albums` escriben en ellas), así que el índice
+            -- sigue coherente.
+            DROP TRIGGER IF EXISTS track_au;
+            CREATE TRIGGER track_au AFTER UPDATE OF title, artist, album ON track BEGIN
               INSERT INTO track_fts(track_fts, rowid, title, artist, album)
               VALUES ('delete', old.id, old.title, old.artist, coalesce(old.album, ''));
               INSERT INTO track_fts(rowid, title, artist, album)
@@ -1086,15 +1097,11 @@ impl Library {
         Ok(rows)
     }
 
+    /// Nombre histórico de [`all_tracks`](Self::all_tracks), que es la misma
+    /// consulta: estaban duplicadas byte a byte y cualquier arreglo en una
+    /// dejaba a la otra atrás.
     pub fn recent(&self, limit: usize) -> Result<Vec<TrackRow>> {
-        let sql = format!(
-            "{SELECT_TRACK} WHERE t.hidden = 0 ORDER BY t.added_at DESC, t.id DESC LIMIT ?1"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt
-            .query_map(params![limit as i64], row_to_track)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        self.all_tracks(limit)
     }
 
     /// De más reciente a más antigua: lo último que entró en la biblioteca
@@ -1768,10 +1775,27 @@ impl Library {
         } else {
             Vec::new()
         };
-        self.delete_playlist(playlist_id)?;
-        if remove_tracks && !keys.is_empty() {
-            self.hide_tracks(&keys)?;
+        self.count_cache.set(None);
+        self.ready_cache.set(None);
+        *self.playlists_cache.borrow_mut() = None;
+        // Una sola transacción para borrar la lista y ocultar sus pistas: con
+        // dos, un fallo entre medias dejaba la lista ya borrada y las canciones
+        // todavía en la biblioteca, y reintentar no servía porque la lista (de
+        // donde salían las claves) ya no existía.
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM playlist WHERE id = ?1", params![playlist_id])?;
+        for key in &keys {
+            tx.execute(
+                "DELETE FROM playlist_item
+                 WHERE track_id = (SELECT id FROM track WHERE key = ?1)",
+                params![key],
+            )?;
+            tx.execute(
+                "UPDATE track SET hidden = 1 WHERE key = ?1 AND hidden = 0",
+                params![key],
+            )?;
         }
+        tx.commit()?;
         Ok(keys)
     }
 
@@ -1897,7 +1921,10 @@ fn row_to_track(row: &Row<'_>) -> rusqlite::Result<TrackRow> {
         favorite: row.get::<_, i64>(11)? != 0,
         play_count: row.get::<_, i64>(12)?.max(0) as u32,
         art_path: art_path.map(PathBuf::from),
-        added_at: row.get::<_, i64>(13).unwrap_or(0),
+        // Con `?`: era el único campo que se tragaba el error, así que un
+        // `SELECT_TRACK` desordenado no fallaba, ponía a todas las pistas la
+        // fecha 0 y las ordenaba como de 1970.
+        added_at: row.get::<_, i64>(13)?,
         artists: parse_artists_json(artists_json.as_deref()),
         album_artist: album_artist.filter(|value| !value.trim().is_empty()),
     })
@@ -1979,11 +2006,9 @@ pub fn encode_artists_json(artists: &[String]) -> Option<String> {
     serde_json::to_string(artists).ok()
 }
 
+/// Reexportado por comodidad histórica: la implementación vive en `util`.
 pub fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    crate::util::now_ms()
 }
 
 #[cfg(test)]
@@ -2204,6 +2229,20 @@ mod tests {
         // Sin tokens útiles se comporta como "recientes", no como error.
         assert_eq!(lib.search("!!!", 10).unwrap().len(), 0);
         assert_eq!(lib.search("", 10).unwrap().len(), 3);
+    }
+
+    /// El trigger de UPDATE se limita a `title, artist, album`: si dejara de
+    /// dispararse en un cambio de metadatos, el índice FTS se quedaría con el
+    /// título viejo y la búsqueda no encontraría la pista renombrada.
+    #[test]
+    fn search_follows_metadata_updates() {
+        let mut lib = Library::open_in_memory().unwrap();
+        lib.upsert_track(&track("sha1:a", "Nombre viejo", "Artista"))
+            .unwrap();
+        lib.upsert_track(&track("sha1:a", "Nombre nuevo", "Artista"))
+            .unwrap();
+        assert_eq!(lib.search("nuevo", 10).unwrap().len(), 1);
+        assert!(lib.search("viejo", 10).unwrap().is_empty());
     }
 
     #[test]

@@ -277,7 +277,7 @@ impl Db {
         client_key_fp: &str,
         expires_at: i64,
     ) -> Result<(User, String), AppError> {
-        let conn = self.lock()?;
+        let mut conn = self.lock()?;
         let existing = conn
             .query_row(
                 "SELECT id, name, avatar, client_key_fp
@@ -286,6 +286,12 @@ impl Db {
                 |row| Ok((map_user(row)?, row.get::<_, Option<String>>(3)?)),
             )
             .optional()?;
+
+        // Todo lo que escribe va en una sola transacción: si fallara el INSERT
+        // de la presencia quedaría un usuario sin fila en `user_presence`, que
+        // desaparece de los JOIN de `list_users` y no tiene reparación desde el
+        // cliente (el login lo encuentra y no vuelve a crearlo).
+        let tx = conn.transaction()?;
 
         let user = match existing {
             Some((user, bound_key)) => {
@@ -297,7 +303,7 @@ impl Db {
                     None => {
                         // Usuario creado antes de existir las claves de cliente:
                         // se ata a la primera clave que haga login con su nombre.
-                        conn.execute(
+                        tx.execute(
                             "UPDATE users SET client_key_fp = ?1 WHERE id = ?2",
                             params![client_key_fp, user.id],
                         )?;
@@ -312,12 +318,12 @@ impl Db {
             None => {
                 let id = Uuid::new_v4().to_string();
                 let now = now_ms();
-                conn.execute(
+                tx.execute(
                     "INSERT INTO users (id, name, avatar, invite_code, client_key_fp, created_at)
                      VALUES (?1, ?2, NULL, '', ?3, ?4)",
                     params![id, name, client_key_fp, now],
                 )?;
-                conn.execute(
+                tx.execute(
                     "INSERT INTO user_presence (user_id, online, last_seen, now_playing, playing)
                      VALUES (?1, 0, ?2, NULL, 0)
                      ON CONFLICT(user_id) DO NOTHING",
@@ -333,14 +339,14 @@ impl Db {
 
         let token = random_secret(32);
         let token_hash = hex::encode(sha256(token.as_bytes()));
-        conn.execute(
+        tx.execute(
             "INSERT INTO sessions (token, user_id, client_key_fp, created_at, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![token_hash, user.id, client_key_fp, now_ms(), expires_at],
         )?;
         // Un dispositivo por amigo es lo normal; 10 sesiones vivas sobran y
         // evitan que un bucle de login haga crecer la tabla sin límite.
-        conn.execute(
+        tx.execute(
             "DELETE FROM sessions
              WHERE user_id = ?1
                AND token NOT IN (
@@ -351,6 +357,7 @@ impl Db {
                )",
             [&user.id],
         )?;
+        tx.commit()?;
         Ok((user, token))
     }
 
@@ -396,9 +403,13 @@ impl Db {
     /// mayor.
     pub fn purge_history(&self, keep_days: i64) -> Result<(usize, usize), AppError> {
         let cutoff = now_ms() - keep_days * 24 * 60 * 60 * 1_000;
-        let conn = self.lock()?;
-        let chat = conn.execute("DELETE FROM chat WHERE ts < ?1", [cutoff])?;
-        let events = conn.execute("DELETE FROM play_event WHERE ts < ?1", [cutoff])?;
+        let mut conn = self.lock()?;
+        // Las dos purgas van en la misma transacción: media retención aplicada
+        // dejaría las dos tablas desincronizadas y el recuento mentiría.
+        let tx = conn.transaction()?;
+        let chat = tx.execute("DELETE FROM chat WHERE ts < ?1", [cutoff])?;
+        let events = tx.execute("DELETE FROM play_events WHERE ts < ?1", [cutoff])?;
+        tx.commit()?;
         Ok((chat, events))
     }
 
@@ -452,7 +463,7 @@ impl Db {
                 "no puedes añadirte a ti mismo".to_string(),
             ));
         }
-        let conn = self.lock()?;
+        let mut conn = self.lock()?;
         let target = conn
             .query_row(
                 "SELECT id, name, avatar FROM users WHERE id = ?1",
@@ -462,14 +473,19 @@ impl Db {
             .optional()?
             .ok_or_else(|| AppError::NotFound("user not found".to_string()))?;
         let now = now_ms();
+        // Las dos direcciones en la misma transacción: si solo entrara una, la
+        // amistad quedaría de un solo lado y el afectado no aparecería en
+        // `friend_users` del otro sin ninguna forma de arreglarlo desde la API.
+        let tx = conn.transaction()?;
         for (a, b) in [(user_id, target_id), (target_id, user_id)] {
-            conn.execute(
+            tx.execute(
                 "INSERT INTO friends (user_id, target_id, accepted, created_at)
                  VALUES (?1, ?2, 1, ?3)
                  ON CONFLICT(user_id, target_id) DO UPDATE SET accepted = 1",
                 params![a, b, now],
             )?;
         }
+        tx.commit()?;
         Ok(target)
     }
 
@@ -1403,4 +1419,51 @@ fn renumber_queue(conn: &Connection, room_id: &str) -> Result<(), AppError> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// La retención de eventos solo funciona si el DELETE acierta con el nombre
+    /// de la tabla: con `play_event` (en singular) la sentencia fallaba siempre
+    /// y `play_events` crecía sin límite mientras el error se perdía.
+    #[test]
+    fn purge_history_deletes_only_old_rows() {
+        let db = Db::open_in_memory().expect("db en memoria");
+        let now = now_ms();
+        let old = now - 40 * 24 * 60 * 60 * 1_000;
+        {
+            let conn = db.lock().expect("lock");
+            conn.execute(
+                "INSERT INTO play_events (id, room_id, user_id, track_json, ts, ms_played)
+                 VALUES ('viejo', 'r1', 'u1', '{}', ?1, 0), ('nuevo', 'r1', 'u1', '{}', ?2, 0)",
+                params![old, now],
+            )
+            .expect("eventos");
+            conn.execute(
+                "INSERT INTO chat (id, room_id, user_id, text, ts)
+                 VALUES ('viejo', 'r1', 'u1', 'hola', ?1), ('nuevo', 'r1', 'u1', 'hola', ?2)",
+                params![old, now],
+            )
+            .expect("chat");
+        }
+
+        let (chat, events) = db.purge_history(30).expect("purga");
+        assert_eq!((chat, events), (1, 1));
+
+        let conn = db.lock().expect("lock");
+        let events_left: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT id FROM play_events").expect("prepare");
+            let rows = stmt.query_map([], |row| row.get(0)).expect("query");
+            rows.collect::<rusqlite::Result<Vec<_>>>().expect("filas")
+        };
+        assert_eq!(events_left, vec!["nuevo".to_string()]);
+        let chat_left: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT id FROM chat").expect("prepare");
+            let rows = stmt.query_map([], |row| row.get(0)).expect("query");
+            rows.collect::<rusqlite::Result<Vec<_>>>().expect("filas")
+        };
+        assert_eq!(chat_left, vec!["nuevo".to_string()]);
+    }
 }

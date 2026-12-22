@@ -258,8 +258,10 @@ impl SpoteEngine {
         query: String,
         limit: u32,
     ) -> Result<CatalogSearchDto, SpoteError> {
-        let result =
-            spotify_api::search_all(&query, limit as usize).map_err(SpoteError::catalog)?;
+        // `RustBridge.kt` pasa `limit.toUInt()`: un `Int` negativo se vuelve
+        // ~4 000 millones. Sin el tope, esto materializa el catálogo entero.
+        let result = spotify_api::search_all(&query, limit.min(MAX_LIST_LIMIT) as usize)
+            .map_err(SpoteError::catalog)?;
         Ok(CatalogSearchDto {
             provider: result.provider,
             tracks: result.tracks.iter().map(catalog_track_dto).collect(),
@@ -448,7 +450,7 @@ impl SpoteEngine {
     pub fn tracks_without_art(&self, limit: u32) -> Result<Vec<TrackDto>, SpoteError> {
         let lib = self.lib()?;
         let rows = lib
-            .tracks_without_art(limit as usize)
+            .tracks_without_art(limit.min(MAX_LIST_LIMIT) as usize)
             .map_err(SpoteError::library)?;
         Ok(rows.iter().map(TrackDto::from).collect())
     }

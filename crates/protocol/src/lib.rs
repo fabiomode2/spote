@@ -136,7 +136,9 @@ impl RoomState {
         if !self.playing {
             return self.position_ms;
         }
-        let elapsed = (server_now - self.anchor_ms).max(0) as u64;
+        // `anchor_ms` llega de la red sin cota: con un `i64::MIN` la resta
+        // desborda y peta en debug. El cliente Kotlin ya saturaba; aquí igual.
+        let elapsed = server_now.saturating_sub(self.anchor_ms).max(0) as u64;
         self.position_ms.saturating_add(elapsed)
     }
 }
@@ -447,6 +449,27 @@ mod tests {
             ..state
         };
         assert_eq!(paused.target_position(99_999), 10_000);
+    }
+
+    /// `anchor_ms` se deserializa sin cota desde cualquier cliente: con
+    /// `i64::MIN` la resta desbordaba (panic en debug) y tumbaba al host.
+    #[test]
+    fn target_position_saturates_on_hostile_anchor() {
+        let past = RoomState {
+            playing: true,
+            position_ms: 0,
+            anchor_ms: i64::MIN,
+            ..Default::default()
+        };
+        assert_eq!(past.target_position(0), i64::MAX as u64);
+
+        let future = RoomState {
+            playing: true,
+            position_ms: 0,
+            anchor_ms: i64::MAX,
+            ..Default::default()
+        };
+        assert_eq!(future.target_position(0), 0);
     }
 
     #[test]

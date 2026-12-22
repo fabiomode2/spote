@@ -1,6 +1,6 @@
 //! Configuración y rutas. Todo tiene defaults: `spote` sin config funciona.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -128,7 +128,6 @@ pub struct ServerCfg {
 #[serde(default)]
 pub struct PlayerCfg {
     pub volume: f32,
-    pub prefetch: usize,
     pub mpv_path: String,
     /// Reproduce una URL resuelta mientras se descarga la pista en segundo plano.
     pub streaming: bool,
@@ -142,7 +141,6 @@ impl Default for PlayerCfg {
     fn default() -> Self {
         Self {
             volume: 0.8,
-            prefetch: 2,
             mpv_path: "mpv".to_string(),
             streaming: true,
             stream_cache: true,
@@ -198,8 +196,6 @@ pub struct UiCfg {
     pub list_cards: bool,
     /// Visualizador como fondo de toda la UI, no solo en la franja.
     pub viz_background: bool,
-    /// Centra verticalmente el bloque de paneles (el cuadrado), no el texto.
-    pub vcenter: bool,
     /// Efecto de las miniaturas de las listas: `palette`, `plain` u `off`.
     pub thumb_mode: String,
     /// Dibuja la barra de progreso dentro de la franja del visualizador.
@@ -423,7 +419,6 @@ impl Default for UiCfg {
             art_rotate_off: false,
             list_cards: false,
             viz_background: false,
-            vcenter: true,
             thumb_mode: "plain".to_string(),
             progress_in_viz: false,
             bar_width_pct: 70,
@@ -461,22 +456,10 @@ impl Default for UiCfg {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DownloadCfg {
-    pub format: String,
     pub dir: String,
-    pub update_ytdlp: bool,
-}
-
-impl Default for DownloadCfg {
-    fn default() -> Self {
-        Self {
-            format: "opus".to_string(),
-            dir: String::new(),
-            update_ytdlp: true,
-        }
-    }
 }
 
 impl Config {
@@ -493,28 +476,30 @@ impl Config {
                         eprintln!("spote: config inválida en {}: {err}", path.display());
                         // Se conserva una copia para que el usuario pueda
                         // recuperar sus ajustes si el siguiente save() escribe
-                        // los defaults. Con timestamp para no pisar el backup
-                        // bueno si hay dos cargas inválidas seguidas.
-                        let stamp = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        let _ =
-                            std::fs::copy(&path, path.with_extension(format!("toml.bak-{stamp}")));
+                        // los defaults.
+                        let _ = backup_config(&path);
                         Self::default()
                     }
                 };
                 cfg.audio = cfg.audio.sanitized();
                 // Configs anteriores al rediseño: la rotación venía encendida y
                 // no existía `[ui.layout]`. Solo se migra si el TOML era válido.
-                if valid && !text.contains("[ui.layout]") {
+                if valid && !has_ui_layout(&text) {
                     cfg.ui.layout = LayoutCfg::default();
                     cfg.ui.layout.vcenter = true;
                     cfg.ui.art_rotate = false;
                     if cfg.ui.thumb_mode == "off" {
                         cfg.ui.thumb_mode = "plain".into();
                     }
-                    let _ = cfg.save();
+                    // Un fallo al guardar no se silencia: la migración se
+                    // reaplicaría en cada arranque y el layout elegido por el
+                    // usuario no se respetaría nunca.
+                    if let Err(err) = cfg.save() {
+                        eprintln!(
+                            "spote: no se pudo guardar la migración de config en {}: {err}",
+                            path.display()
+                        );
+                    }
                 }
                 if valid && !cfg.ui.ui_v2_migrated {
                     // La primera versión del rediseño dejó el rim y el
@@ -530,11 +515,28 @@ impl Config {
                         cfg.ui.chrome_opacity = 40;
                     }
                     cfg.ui.ui_v2_migrated = true;
-                    let _ = cfg.save();
+                    if let Err(err) = cfg.save() {
+                        eprintln!(
+                            "spote: no se pudo guardar la migración de config en {}: {err}",
+                            path.display()
+                        );
+                    }
                 }
                 cfg
             }
-            Err(_) => Self::default(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(err) => {
+                // Un fallo de lectura (permisos, E/S) no significa «no hay
+                // config»: arrancar con defaults y dejar que el siguiente
+                // `save()` escriba encima perdía `server.token`, la invitación y
+                // `client_key` sin avisar. Se avisa, se guarda copia y se sigue.
+                eprintln!(
+                    "spote: no se pudo leer {} ({err}); se arranca con la config por defecto",
+                    path.display()
+                );
+                let _ = backup_config(&path);
+                Self::default()
+            }
         }
     }
 
@@ -572,6 +574,34 @@ impl Config {
             expand(&self.download.dir)
         }
     }
+}
+
+/// Copia la config a `config.toml.bak-<stamp>` antes de que un `save()`
+/// posterior escriba los defaults encima: es la única forma de recuperar el
+/// token, la invitación y la clave de cliente de un fichero ilegible o roto.
+/// Con timestamp para no pisar el backup bueno si hay dos cargas seguidas.
+fn backup_config(path: &Path) -> std::io::Result<()> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    std::fs::copy(path, path.with_extension(format!("toml.bak-{stamp}")))?;
+    Ok(())
+}
+
+/// ¿La config declara `[ui.layout]`? Es la marca de que es posterior al
+/// rediseño, y `Config` no sirve para saberlo porque `#[serde(default)]` la
+/// rellena. Se mira el TOML ya parseado y no el texto: un comentario que
+/// mencionara `[ui.layout]` desactivaba la migración del layout.
+fn has_ui_layout(text: &str) -> bool {
+    text.parse::<toml::Table>()
+        .map(|table| {
+            table
+                .get("ui")
+                .and_then(|ui| ui.get("layout"))
+                .is_some()
+        })
+        .unwrap_or(false)
 }
 
 /// `~/.config/spote/config.toml`
@@ -656,6 +686,16 @@ mod tests {
             cfg.audio.normalize_tracks,
             "la nivelación debe venir activa"
         );
+    }
+
+    /// La migración del layout borra el que hubiera, así que solo debe saltar
+    /// cuando de verdad no existe la tabla: un comentario que la mencione no
+    /// puede desactivarla (ni un fichero sin ella activarla).
+    #[test]
+    fn layout_migration_looks_at_the_parsed_table() {
+        assert!(!has_ui_layout(""));
+        assert!(!has_ui_layout("# ya migrado a [ui.layout]\n[ui]\nfps = 30\n"));
+        assert!(has_ui_layout("[ui.layout]\nvcenter = false\n"));
     }
 
     #[test]
