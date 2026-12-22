@@ -32,6 +32,7 @@ MPRIS, SQLite) vive en un worker.
 | `app/albums.rs` | página de álbum (biblioteca o catálogo), tracklist, descarga completa y guardar como lista. |
 | `app/artist.rs` | perfil de artista (Spotify/Deezer) y backfill de portada/metadatos. |
 | `app/context.rs` | menú contextual de clic derecho (estado, borrar, descargar, artista). |
+| `app/cover_search.rs` | búsqueda manual de portada: candidatas, vista previa y aplicación. |
 | `app/layout_editor.rs` | editor de diseño en caliente (`E`): paneles, docks y tamaños. |
 | `app/keymap.rs` | fuente única de leyendas y ayuda; la barra inferior no miente. |
 | `app/audio_ui.rs` | pestaña `♫ audio`: EQ de 10 bandas, preamp, normalización y limitador. |

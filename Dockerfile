@@ -11,8 +11,10 @@ RUN cargo build --release --locked -p spote-server --bin spoted
 
 FROM debian:bookworm-slim
 
+# `useradd`/`groupadd` ya vienen en la base (paquete `passwd`), y el servidor
+# habla SQLite por rusqlite: el CLI `sqlite3` no lo invoca nadie en runtime.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl tini passwd sqlite3 \
+    && apt-get install -y --no-install-recommends ca-certificates curl tini \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 spote \
     && useradd --system --uid 10001 --gid spote \

@@ -103,12 +103,23 @@ install_prebuilt() {
   asset="spote-${triple}"
   url="https://github.com/$REPO/releases/latest/download/${asset}"
   tmp="$(mktemp)"
-  if ! curl -fsSL --retry 2 -o "$tmp" "$url"; then
+  if ! curl -fsSL --retry 2 --proto '=https' --tlsv1.2 -o "$tmp" "$url"; then
     rm -f "$tmp"
     warn "no hay binario publicado para $triple en v$version"
     return 1
   fi
-  if curl -fsSL --retry 2 -o "$tmp.sha256" "$url.sha256" 2>/dev/null; then
+  # Que el `.sha256` no baje no significa «no hay nada que comprobar»: antes el
+  # fallo se confundía con ausencia de hash y se instalaba el binario a ciegas.
+  # Sin hash no se instala nada, salvo que se pida explícitamente el riesgo.
+  if ! curl -fsSL --retry 2 --proto '=https' --tlsv1.2 -o "$tmp.sha256" "$url.sha256"; then
+    if [[ "${SPOTE_SKIP_VERIFY:-0}" != 1 ]]; then
+      rm -f "$tmp"
+      warn "no pude descargar el sha256 de $asset: no instalo sin verificar"
+      warn "para asumir el riesgo: SPOTE_SKIP_VERIFY=1 scripts/install.sh --prebuilt"
+      return 1
+    fi
+    warn "sin sha256 para $asset; instalo sin verificar (SPOTE_SKIP_VERIFY=1)"
+  else
     expected="$(tr -d '[:space:]' < "$tmp.sha256")"
     actual="$(sha256sum "$tmp" | awk '{print $1}')"
     rm -f "$tmp.sha256"
@@ -125,7 +136,7 @@ install_prebuilt() {
   say "spote v$version instalado desde la release"
   # El servidor social no siempre hace falta: si está publicado, se instala.
   local server="spoted-${triple}"
-  if curl -fsSL --retry 1 -o "$tmp" \
+  if curl -fsSL --retry 1 --proto '=https' --tlsv1.2 -o "$tmp" \
     "https://github.com/$REPO/releases/latest/download/${server}" 2>/dev/null; then
     install -m 755 "$tmp" "$BIN_DIR/.spoted.new"
     mv -f "$BIN_DIR/.spoted.new" "$BIN_DIR/spoted"
