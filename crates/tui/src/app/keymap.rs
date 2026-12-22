@@ -39,7 +39,7 @@ pub fn help_sections() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)>
                 ("⟲", "volver a la línea actual"),
                 ("G", "letras inventadas: captions/ASR on/off"),
                 ("⟳", "buscar otra letra y borrar la caché"),
-                ("b / ⌕", "búsqueda manual con candidatos y vista previa"),
+                ("⇧L / ⌕", "búsqueda manual con candidatos y vista previa"),
                 ("B", "buscar portada a mano (candidatas con vista previa)"),
                 ("M", "siguiente modo de arte"),
                 ("P", "menú de paletas de la portada"),
@@ -367,7 +367,7 @@ impl App {
                     label: "zoom letra",
                 },
                 Hint {
-                    key: "b",
+                    key: "⇧L",
                     label: "buscar letra a mano",
                 },
                 Hint {

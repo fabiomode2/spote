@@ -1165,7 +1165,13 @@ impl TunebatWorker {
                     while guard.is_none() {
                         guard = cvar.wait(guard).unwrap_or_else(|err| err.into_inner());
                     }
-                    guard.take().expect("hay trabajo")
+                    // Si el canal se cierra entre el `wait` y el `take`, el
+                    // hilo sale en vez de paniquear: un panic aquí dejaba el
+                    // worker de Tunebat muerto y el BPM sin actualizarse.
+                    match guard.take() {
+                        Some(job) => job,
+                        None => continue,
+                    }
                 };
                 let spotify_id = tunebat::spotify_id_from_key(&job.key);
                 let result = tunebat::lookup(

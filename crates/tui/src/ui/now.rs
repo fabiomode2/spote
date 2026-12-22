@@ -49,6 +49,10 @@ pub(super) fn draw_now(app: &mut App, buf: &mut Buffer, layout: &Layout, pal: &P
         let art_rect = centered(inner, w, h);
         draw_art(app, buf, art_rect, pal, 1.0);
         frame_art(app, buf, art_rect, pal);
+        // El área grande se registra antes que la portada: el último hitbox
+        // registrado gana, así que al revés el clic sobre la portada caía en
+        // `CenterArt` y nunca reproducía.
+        app.hit.add(area, Action::CenterArt);
         if let Some(track) = app.now.track.clone() {
             let caption = Rect::new(
                 art_rect.x,
@@ -72,7 +76,6 @@ pub(super) fn draw_now(app: &mut App, buf: &mut Buffer, layout: &Layout, pal: &P
             Style::new().fg(color(pal.dim)),
             Alignment::Right,
         );
-        app.hit.add(area, Action::CenterArt);
         return;
     }
 
@@ -130,7 +133,7 @@ pub(super) fn draw_now(app: &mut App, buf: &mut Buffer, layout: &Layout, pal: &P
     }
 
     let Some(track) = app.now.track.clone() else {
-        draw_empty_now(app, buf, rect, pal);
+        draw_empty_now(buf, rect, pal);
         return;
     };
 
@@ -366,7 +369,7 @@ pub(super) fn draw_now(app: &mut App, buf: &mut Buffer, layout: &Layout, pal: &P
     draw_lyrics(app, buf, lyrics_rect, pal);
 }
 
-pub(super) fn draw_empty_now(app: &mut App, buf: &mut Buffer, rect: Rect, pal: &Palette) {
+pub(super) fn draw_empty_now(buf: &mut Buffer, rect: Rect, pal: &Palette) {
     let lines = [
         "nada sonando todavía",
         "",
@@ -374,6 +377,12 @@ pub(super) fn draw_empty_now(app: &mut App, buf: &mut Buffer, rect: Rect, pal: &
         "/      ›  busca una canción y descárgala",
         "t      ›  sigue lo que suena en spotify",
     ];
+    // Con el panel estrecho `rect.y + rect.height / 2 - 2` restaba en u16: una
+    // zona de contenido de una fila hacía panic en debug y daba la vuelta en
+    // release. Si no cabe el bloque entero, no hay nada que centrar.
+    if rect.height < lines.len() as u16 {
+        return;
+    }
     let mut y = rect.y + rect.height / 2 - 2;
     for (i, line) in lines.iter().enumerate() {
         text_at(
@@ -385,7 +394,6 @@ pub(super) fn draw_empty_now(app: &mut App, buf: &mut Buffer, rect: Rect, pal: &
         );
         y += 1;
     }
-    let _ = app;
 }
 
 /// Marco fino alrededor de la portada: la separa del fondo sin recortarla.
@@ -508,7 +516,9 @@ pub(super) fn draw_lyrics(app: &mut App, buf: &mut Buffer, rect: Rect, pal: &Pal
         rect.width,
         rect.height.saturating_sub(toolbar_h),
     );
-    let doc = app.lyrics.as_ref().expect("la letra estaba cargada");
+    let Some(doc) = app.lyrics.as_ref() else {
+        return;
+    };
     // Tamaño: no se puede cambiar la fuente de la terminal, pero sí el ancho
     // de columna y el aire entre líneas. "Grande" = menos palabras por línea,
     // más altura y negrita, que es lo que se percibe como letra grande.

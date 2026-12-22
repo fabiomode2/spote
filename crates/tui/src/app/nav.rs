@@ -134,7 +134,6 @@ impl App {
         self.active_doc = Some(index);
         self.restore_snapshot(snapshot);
         self.refresh_active_doc_title();
-        self.request_redraw();
         true
     }
 
@@ -150,7 +149,6 @@ impl App {
                 self.restore_snapshot(tab.base);
                 self.refresh_view();
             }
-            self.request_redraw();
             return true;
         }
         if was_active {
@@ -161,7 +159,6 @@ impl App {
                 self.restore_snapshot(snapshot);
                 self.refresh_active_doc_title();
             }
-            self.request_redraw();
         } else if let Some(active) = self.active_doc {
             // Al cerrar una pestaña anterior, el índice activo se desplaza.
             self.active_doc = Some(if index < active { active - 1 } else { active });
@@ -191,7 +188,6 @@ impl App {
             forward: Vec::new(),
         });
         self.active_doc = Some(self.doc_tabs.len() - 1);
-        self.request_redraw();
     }
 
     pub fn cycle_doc(&mut self, forward: bool) {
@@ -224,7 +220,6 @@ impl App {
             if let Some(snapshot) = restore {
                 self.restore_snapshot(snapshot);
                 self.refresh_active_doc_title();
-                self.request_redraw();
                 return true;
             }
             if close {
@@ -237,7 +232,6 @@ impl App {
             self.section_forward.push(current);
             self.restore_snapshot(snapshot);
             self.refresh_view();
-            self.request_redraw();
             return true;
         }
         false
@@ -255,7 +249,6 @@ impl App {
             if let Some(snapshot) = target {
                 self.restore_snapshot(snapshot);
                 self.refresh_active_doc_title();
-                self.request_redraw();
                 return true;
             }
         }
@@ -264,7 +257,6 @@ impl App {
             self.section_back.push(current);
             self.restore_snapshot(snapshot);
             self.refresh_view();
-            self.request_redraw();
             return true;
         }
         false
@@ -294,6 +286,5 @@ impl App {
             self.selected = self.selected.min(self.view.len().saturating_sub(1));
         }
         self.refresh_view();
-        self.request_redraw();
     }
 }

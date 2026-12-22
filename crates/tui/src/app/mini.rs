@@ -49,7 +49,7 @@ impl App {
             .unwrap_or_default();
         for command in commands {
             match command {
-                MiniCommand::PlayPause => self.toggle_play(),
+                MiniCommand::PlayPause => self.toggle_play_command(),
                 MiniCommand::Next => self.next_track(),
                 MiniCommand::Previous => self.prev_track(),
                 MiniCommand::Seek(ms) => self.seek_to(ms),

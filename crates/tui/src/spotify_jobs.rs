@@ -17,6 +17,7 @@ use spote_core::discord::{Activity, DiscordWorker};
 use spote_core::harvest::{self, HarvestOptions, Progress};
 
 use crate::app::{App, ToastKind};
+use spote_core::util::now_ms;
 
 /// Eventos que llegan desde los hilos de trabajo.
 pub enum JobEvent {
@@ -369,7 +370,7 @@ impl DiscordPresence {
             return;
         };
 
-        let epoch = epoch_ms();
+        let epoch = now_ms();
         // Nueva pista o salto: el inicio es "ahora menos la posición".
         let expected = self.started_at_ms.map(|start| epoch - start);
         let jumped = expected.is_none_or(|elapsed| elapsed.abs_diff(now.position_ms as i64) > 2_000);
@@ -417,13 +418,6 @@ impl DiscordPresence {
             buttons,
         }));
     }
-}
-
-fn epoch_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 

@@ -336,13 +336,20 @@ pub(super) fn draw_art(app: &mut App, buf: &mut Buffer, rect: Rect, pal: &Palett
 /// Vuelca un `CoverArt` en un rectángulo, escalándolo al hueco.
 ///
 /// `plain` usa los colores tal cual (foto literal); si no, cada celda pasa por
-/// la rampa de la paleta.
+/// la rampa de la paleta. Única implementación: antes había dos copias casi
+/// iguales y solo una recortaba los índices al tamaño real del arte, así que
+/// según por dónde entrara la imagen quedaban huecos en el borde.
 pub(super) fn blit_art(buf: &mut Buffer, rect: Rect, art: &CoverArt, plain: bool, pal: &Palette) {
+    if art.is_empty() {
+        return;
+    }
+    let last_x = art.w.saturating_sub(1);
+    let last_y = art.h.saturating_sub(1);
     for y in 0..rect.height {
         for x in 0..rect.width {
             let sx = (x as u32 * art.w as u32 / rect.width.max(1) as u32) as u16;
             let sy = (y as u32 * art.h as u32 / rect.height.max(1) as u32) as u16;
-            let Some(cell) = art.cell(sx, sy) else {
+            let Some(cell) = art.cell(sx.min(last_x), sy.min(last_y)) else {
                 continue;
             };
             let (fg, bg) = if plain {
@@ -454,50 +461,5 @@ pub(super) fn draw_thumb(
     let album = track.key.starts_with("album:") || track.key.starts_with("albumpage:");
     if !sufficient && !album {
         app.request_thumb(track, rect.width, rect.height);
-    }
-}
-
-/// Pinta un `CoverArt` ya cacheado (perfil de artista, cabeceras...).
-pub(super) fn draw_cached_art(
-    buf: &mut Buffer,
-    rect: Rect,
-    art: &CoverArt,
-    pal: &Palette,
-    plain: bool,
-) {
-    if rect.width < 2 || rect.height < 2 || art.is_empty() {
-        return;
-    }
-    for y in 0..rect.height {
-        for x in 0..rect.width {
-            let sx = (x as u32 * art.w as u32 / rect.width.max(1) as u32) as u16;
-            let sy = (y as u32 * art.h as u32 / rect.height.max(1) as u32) as u16;
-            let Some(cell) = art.cell(
-                sx.min(art.w.saturating_sub(1)),
-                sy.min(art.h.saturating_sub(1)),
-            ) else {
-                continue;
-            };
-            let (fg, bg) = if plain {
-                (cell.fg, cell.bg.unwrap_or(pal.bg_deep))
-            } else {
-                (
-                    pal.ramp_at(luma(cell.fg)),
-                    cell.bg
-                        .map(|bg| pal.ramp_at(luma(bg)))
-                        .unwrap_or(pal.bg_deep),
-                )
-            };
-            let mut glyph = [0u8; 4];
-            let symbol: &str = cell.ch.encode_utf8(&mut glyph);
-            put(
-                buf,
-                rect.x + x,
-                rect.y + y,
-                symbol,
-                color(fg),
-                Some(color(bg)),
-            );
-        }
     }
 }

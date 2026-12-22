@@ -5,9 +5,6 @@ pub(super) fn draw_top(app: &mut App, buf: &mut Buffer, layout: &Layout, pal: &P
     let rect = layout.top;
     fill_soft(buf, rect, pal.bg_deep, chrome_alpha(app), pal.bg_deep);
     // Logo.
-    let logo_style = Style::new()
-        .fg(color(mix_oklab(pal.primary, pal.text, 0.25)))
-        .add_modifier(Modifier::BOLD);
     let kick = app.audio.kick_pulse;
     put(
         buf,
@@ -20,8 +17,6 @@ pub(super) fn draw_top(app: &mut App, buf: &mut Buffer, layout: &Layout, pal: &P
     let mut logo = app.name.clone();
     truncate_chars(&mut logo, rect.width.saturating_sub(12) as usize);
     put(buf, rect.x + 3, rect.y, &logo, color(pal.text), None);
-    let _ = logo_style;
-
     // Navegación de documentos. Las secciones fijas viven en el lateral;
     // arriba solo aparecen las pestañas abiertas, sin duplicar información.
     let mut x = rect.x + 11;

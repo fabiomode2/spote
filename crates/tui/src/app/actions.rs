@@ -214,10 +214,9 @@ impl App {
                             .unwrap_or(false);
                         self.last_click = Some((now, *index));
                         if double && self.queue_len() > 0 {
-                            if let Some(entry) = self.queue.get(self.queue_selected).cloned() {
-                                self.queue.remove(self.queue_selected);
-                                self.play_local(entry.track, entry.path);
-                            }
+                            // Mismo camino que `play_queue_row` en vez de
+                            // repetir el quitar+reproducir a mano.
+                            self.play_queue_row(self.queue_selected);
                         }
                         return;
                     }
@@ -239,11 +238,10 @@ impl App {
                             .unwrap_or(false);
                         self.last_click = Some((now, *index));
                         if double {
-                            match action {
-                                Action::SelectRow(_) => self.play_row(*index),
-                                Action::QueueRow(_) => self.play_queue_row(*index),
-                                _ => {}
-                            }
+                            // Aquí `action` ya es `SelectRow`: preguntar por
+                            // `QueueRow` era una rama muerta (su doble clic se
+                            // atiende en su propio brazo).
+                            self.play_row(*index);
                         }
                     }
                     _ => {}
@@ -397,7 +395,7 @@ impl App {
             Action::PaletteApply(album) => {
                 self.palette_apply(album);
             }
-            Action::PlayPause => self.toggle_play(),
+            Action::PlayPause => self.toggle_play_command(),
             Action::Next => self.next_track(),
             Action::Prev => self.prev_track(),
             Action::LoopToggle => self.toggle_loop(),
@@ -659,6 +657,10 @@ impl App {
             Action::AlbumPageSave => self.save_album_page_playlist(),
             Action::AlbumPageClose => self.close_album_page(),
             Action::RefreshLibrary => self.refresh_library(),
+            // El clic izquierdo en estas dos cabeceras no hace nada a
+            // propósito: quien las atiende es el clic derecho, que abre el
+            // menú de contexto en `context.rs`. La variante no se puede borrar
+            // porque el hitmap las registra desde `ui/`.
             Action::NavMenu | Action::QueueMenu => {}
             Action::Quit => {
                 self.persist_volume();

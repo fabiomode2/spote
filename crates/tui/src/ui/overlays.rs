@@ -958,7 +958,7 @@ pub(super) fn draw_effects(app: &mut App, buf: &mut Buffer, layout: &Layout, pal
             "{} {}  ·  {}  ·  {:.0}%  ·  {}",
             if on { "●" } else { "○" },
             layer.effect.name(),
-            blend_label(layer.blend),
+            layer.blend.label(),
             layer.opacity * 100.0,
             mask_label(layer.mask)
         );
@@ -993,16 +993,6 @@ pub(super) fn draw_effects(app: &mut App, buf: &mut Buffer, layout: &Layout, pal
             Style::new().fg(color(pal.dim)),
             Alignment::Left,
         );
-    }
-}
-
-pub(super) fn blend_label(blend: Blend) -> &'static str {
-    match blend {
-        Blend::Normal => "normal",
-        Blend::Add => "add",
-        Blend::Screen => "screen",
-        Blend::Multiply => "multiply",
-        Blend::Overlay => "overlay",
     }
 }
 
@@ -1303,12 +1293,12 @@ pub(super) fn draw_artist(app: &mut App, buf: &mut Buffer, layout: &Layout, pal:
     let image_h = if image_w > 0 { 12 } else { 0 };
     if image_w > 0 {
         if let Some(art) = &app.artist_art {
-            draw_cached_art(
+            blit_art(
                 buf,
                 Rect::new(inner.x, inner.y, image_w, image_h),
                 art,
-                pal,
                 true,
+                pal,
             );
         } else {
             fill(
@@ -1605,10 +1595,9 @@ pub(super) fn draw_album_page(app: &mut App, buf: &mut Buffer, layout: &Layout, 
         }
         let duration = format_ms(track.duration_ms);
         let d_w = duration.chars().count() as u16;
-        let ready = app
-            .lib
-            .local_path(&track.key)
-            .is_some_and(|path| path.exists());
+        // `local_path` ya filtra con `exists()`; repetirlo aquí costaba un stat
+        // extra por pista y por frame.
+        let ready = app.lib.local_path(&track.key).is_some();
         put(
             buf,
             row.x + 2,

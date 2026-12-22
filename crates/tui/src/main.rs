@@ -55,6 +55,22 @@ pub(crate) mod test_support {
     pub fn home_lock() -> MutexGuard<'static, ()> {
         HOME_LOCK.lock().unwrap_or_else(|err| err.into_inner())
     }
+
+    /// App real con un HOME temporal: `App::new` abre la base de datos y crea
+    /// carpetas. El turno (`MutexGuard`) va con el App porque `SPOTE_HOME` es
+    /// global al proceso.
+    pub fn app(name: &str) -> (crate::app::App, MutexGuard<'static, ()>) {
+        let lock = home_lock();
+        let home = std::env::temp_dir().join(format!("spote-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("SPOTE_HOME", &home);
+        // Los workers crean clientes HTTP y sin proveedor de cripto panican.
+        spote_core::crypto::install();
+        let mut cfg = spote_core::config::Config::default();
+        cfg.server.url.clear();
+        cfg.ui.viz_enabled = false;
+        (crate::app::App::new(cfg).unwrap(), lock)
+    }
 }
 
 /// Límites del ritmo de la UI (`fps`). Por debajo de 20 la interfaz se siente
@@ -724,8 +740,10 @@ fn wait_download(downloader: &Downloader, key: &str, timeout: Duration) -> Resul
                 }
                 return Err(anyhow::anyhow!(message));
             }
-            Some(_) => continue,
-            None => std::thread::sleep(Duration::from_millis(80)),
+            // Canal vacío o evento de otra clave: dormir también en el segundo
+            // caso. Con un `continue` seco, el progreso de otra descarga
+            // reencolaba el sondeo sin parar y esta espera giraba en vacío.
+            _ => std::thread::sleep(Duration::from_millis(80)),
         }
     }
     Err(anyhow::anyhow!("timeout esperando la descarga"))
@@ -1029,8 +1047,8 @@ fn event_loop(
             return Ok(());
         }
 
-        // Con animación, al ritmo de `fps`; parado, a 10 Hz. Antes se repintaba
-        // a 60-120 Hz siempre, incluso con la UI congelada.
+        // Con animación, al ritmo de `fps`; parado, a 20 Hz (`IDLE_POLL`).
+        // Antes se repintaba a 60-120 Hz siempre, incluso con la UI congelada.
         let wait = if animating {
             // El reloj de efectos decide cuándo cambia el canvas; el bucle solo
             // tiene que llegar a tiempo para no perder ese frame. El tope de
@@ -1057,7 +1075,6 @@ fn event_loop(
                         // No se borra el arte: se mantiene la imagen anterior
                         // escalada hasta que el worker entregue el tamaño nuevo.
                         app.hard_clear = true;
-                        app.request_redraw();
                     }
                     _ => {}
                 }

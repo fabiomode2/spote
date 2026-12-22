@@ -366,14 +366,8 @@ impl App {
                 self.art_rotate_off = !self.art_rotate_off;
                 self.cfg.ui.art_rotate_off = self.art_rotate_off;
             }
-            SettingRow::VizBackground => {
-                self.viz_background = !self.viz_background;
-                self.cfg.ui.viz_background = self.viz_background;
-            }
-            SettingRow::Cards => {
-                self.list_cards = !self.list_cards;
-                self.cfg.ui.list_cards = self.list_cards;
-            }
+            SettingRow::VizBackground => self.set_viz_background(!self.viz_background),
+            SettingRow::Cards => self.set_list_cards(!self.list_cards),
             SettingRow::Vcenter => {
                 self.vcenter = !self.vcenter;
                 self.cfg.ui.layout.vcenter = self.vcenter;
@@ -420,9 +414,24 @@ impl App {
     pub fn set_zen(&mut self, zen: bool) {
         self.zen = zen;
         self.cfg.ui.zen = zen;
+        self.save_config();
     }
 
-    pub fn request_redraw(&mut self) {
+    /// Visualizador de fondo. Lo usan el ajuste y el atajo `b`: la única
+    /// fuente del valor es `cfg.ui.viz_background`, y el campo de `App` es su
+    /// espejo (antes el atajo solo movía el espejo y el cambio se perdía al
+    /// reiniciar o al guardar cualquier otro ajuste).
+    pub fn set_viz_background(&mut self, on: bool) {
+        self.viz_background = on;
+        self.cfg.ui.viz_background = on;
+    }
+
+    /// Lista compacta o tarjetas. Mismo patrón que el fondo del visualizador:
+    /// el atajo `z` escribía solo el espejo de `App` y el cambio se perdía al
+    /// reiniciar (y la fila de ajustes seguía enseñando el valor viejo).
+    pub fn set_list_cards(&mut self, on: bool) {
+        self.list_cards = on;
+        self.cfg.ui.list_cards = on;
     }
 
     // ------------------------------------------------------------- Spotify

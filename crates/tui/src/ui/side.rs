@@ -822,20 +822,6 @@ pub(super) fn blit_viz(
     );
 }
 
-/// Copia el canvas del visualizador usando el fondo propio del efecto: las
-/// celdas que el efecto deja en blanco llevan el gradiente de la paleta, así
-/// que a pantalla completa no se ve el mosaico detrás de los glifos.
-pub(super) fn blit_viz_cover(
-    app: &App,
-    buf: &mut Buffer,
-    dst: Rect,
-    src_y0: u16,
-    bg_amount: f32,
-    scale: u16,
-) {
-    blit_layer_impl(&app.viz.output, buf, dst, src_y0, 1.0, bg_amount, scale, true);
-}
-
 /// Tinta de una celda del visualizador. Los efectos dibujan trazos con alfa
 /// 0.4-0.8: a pelo se veían finos y apagados, así que se empuja un poco la
 /// opacidad (22 %) y la luz (8 %) sin tocar la paleta.
@@ -860,10 +846,9 @@ pub(super) fn blit_layer(
     bg_amount: f32,
     scale: u16,
 ) {
-    blit_layer_impl(layer, buf, dst, src_y0, fg_amount, bg_amount, scale, false);
+    blit_layer_impl(layer, buf, dst, src_y0, fg_amount, bg_amount, scale);
 }
 
-#[allow(clippy::too_many_arguments)]
 fn blit_layer_impl(
     layer: &crate::viz::Layer,
     buf: &mut Buffer,
@@ -872,7 +857,6 @@ fn blit_layer_impl(
     fg_amount: f32,
     bg_amount: f32,
     scale: u16,
-    cover_bg: bool,
 ) {
     if layer.w == 0 || layer.h == 0 {
         return;
@@ -883,9 +867,11 @@ fn blit_layer_impl(
         return;
     }
     let width = area.width as usize;
+    let owns_cell = bg_amount > 0.001;
     for y in clip.y..clip.y + clip.height {
         let start = (y - area.y) as usize * width + (clip.x - area.x) as usize;
         let sy = (src_y0 + (y - dst.y) / scale).min(layer.h.saturating_sub(1));
+        let base = layer.base_bg(sy);
         for (offset, cell) in buf.content[start..start + clip.width as usize]
             .iter_mut()
             .enumerate()
@@ -902,29 +888,31 @@ fn blit_layer_impl(
             // (mosaico, panel o gradiente) se conserva. Antes se escribía un
             // `pal_hint` opaco y la franja tapaba el mosaico.
             // Celda vacía del canvas sobre un glifo del fondo (el mosaico de
-            // la portada): se deja tal cual. Antes se pisaba con un espacio y
-            // el mosaico desaparecía en cuanto el efecto tapaba la pantalla.
-            if src.ch == ' ' && !cover_bg && cell.symbol() != " " {
+            // la portada): se deja tal cual. Cuando el canvas pinta su propio
+            // fondo (`bg_amount > 0`) la celda entera es del efecto y el
+            // mosaico no asoma.
+            if src.ch == ' ' && !owns_cell && cell.symbol() != " " {
                 continue;
             }
             let under = match cell.bg {
                 Color::Rgb(r, g, b) => (r, g, b),
                 _ => (11, 11, 16),
             };
-            let ink = viz_ink(src.alpha, fg_amount);
-            let fg = mix(under, viz_lit(src.fg), ink);
-            // En modo `cover_bg` solo las celdas vacías pintan fondo: son el
-            // gradiente del efecto. Los glifos conservan el fondo de debajo
-            // para no crear un halo de color alrededor de cada trazo.
-            let paint_bg = bg_amount > 0.001 && (!cover_bg || src.ch == ' ');
-            let bg = if paint_bg {
-                mix(under, src.fg, (src.alpha * bg_amount).clamp(0.0, 1.0))
+            // El fondo se pinta con el degradado del canvas (`row_bg`), no con
+            // el color del glifo: con el color del glifo cada trazo arrastraba
+            // un halo, y al no pintarlo en las celdas con glifo se quedaba el
+            // negro del frame anterior (tinta apagada y huecos).
+            let bg = if owns_cell {
+                mix(under, base, bg_amount.clamp(0.0, 1.0))
             } else {
                 under
             };
+            // La tinta se compone contra ese fondo: mismas cuentas en todos
+            // los frames, sin depender de lo que hubiera antes.
+            let fg = mix(bg, viz_lit(src.fg), viz_ink(src.alpha, fg_amount));
             let mut glyph = [0u8; 4];
             cell.set_symbol(src.ch.encode_utf8(&mut glyph));
-            cell.set_fg(color(if src.ch == ' ' && paint_bg { bg } else { fg }));
+            cell.set_fg(color(if src.ch == ' ' { bg } else { fg }));
             cell.set_bg(color(bg));
         }
     }

@@ -8,11 +8,24 @@
 use super::*;
 
 pub(super) fn draw(app: &mut App, buf: &mut Buffer, area: Rect, pal: &Palette) {
-    let fx = app.cfg.ui.fx.clone();
-    if fx.backdrop == "off" || fx.backdrop == "gradient" {
-        return;
-    }
-    let opacity = (fx.mosaic_opacity.clamp(5, 50) as f32 / 100.0).clamp(0.05, 0.50);
+    // Antes se clonaba el `FxCfg` entero (una docena de `String`) una vez por
+    // frame. Solo se leen estos campos; los dos textos se copian porque el
+    // préstamo choca con las mutaciones de `app` de más abajo.
+    let (motion_cfg, tile_cfg, auto_on, speed_cfg, beat_on, opacity_cfg) = {
+        let fx = &app.cfg.ui.fx;
+        if fx.backdrop == "off" || fx.backdrop == "gradient" {
+            return;
+        }
+        (
+            fx.mosaic_motion.clone(),
+            fx.mosaic_tile.clone(),
+            fx.mosaic_auto,
+            fx.mosaic_speed,
+            fx.mosaic_beat,
+            fx.mosaic_opacity,
+        )
+    };
+    let opacity = (opacity_cfg.clamp(5, 50) as f32 / 100.0).clamp(0.05, 0.50);
     if app.art_size_hint.0 < 4 || app.art_size_hint.1 < 2 {
         // En vistas sin portada grande (biblioteca, ajustes) el mosaico pide
         // su propia miniatura; no debe depender de que otra vista la pida.
@@ -32,8 +45,8 @@ pub(super) fn draw(app: &mut App, buf: &mut Buffer, area: Rect, pal: &Palette) {
         return;
     }
 
-    let motion = fx.mosaic_motion.as_str();
-    let auto = fx.mosaic_auto && motion == "auto";
+    let motion = motion_cfg.as_str();
+    let auto = auto_on && motion == "auto";
     let energy = ((app.song_intensity * 0.72 + app.audio.bass * 0.28).clamp(0.0, 1.0)
         * 10.0)
         .round()
@@ -52,7 +65,7 @@ pub(super) fn draw(app: &mut App, buf: &mut Buffer, area: Rect, pal: &Palette) {
     };
 
     let speed =
-        fx.mosaic_speed.clamp(1, 10) as f32 * 0.11 * if auto { 1.0 + energy * 1.8 } else { 1.0 };
+        speed_cfg.clamp(1, 10) as f32 * 0.11 * if auto { 1.0 + energy * 1.8 } else { 1.0 };
     // 30 fps: el mosaico cambia todas las celdas; 60 fps solo hace que la
     // terminal no pueda seguir el ritmo.
     let step = 1.0 / 30.0;
@@ -61,7 +74,7 @@ pub(super) fn draw(app: &mut App, buf: &mut Buffer, area: Rect, pal: &Palette) {
     // Salto al bombo con histéresis: solo en el ataque, no durante todo el
     // pulso. Evita el parpadeo cuando el valor oscila alrededor del umbral.
     let kick = app.audio.kick_pulse;
-    if fx.mosaic_beat {
+    if beat_on {
         if kick > 0.70 && !app.mosaic_beat_hit {
             app.mosaic_beat_hit = true;
             app.mosaic_beat_env = 1.0;
@@ -78,8 +91,8 @@ pub(super) fn draw(app: &mut App, buf: &mut Buffer, area: Rect, pal: &Palette) {
     // o dos celdas que crece hacia los bordes (ola desde el centro) y
     // contramarcha por filas con la caja.
     let beat = app.mosaic_beat_env;
-    let snare = if fx.mosaic_beat { app.audio.snare_pulse } else { 0.0 };
-    let hat = if fx.mosaic_beat { app.audio.hat_pulse } else { 0.0 };
+    let snare = if beat_on { app.audio.snare_pulse } else { 0.0 };
+    let hat = if beat_on { app.audio.hat_pulse } else { 0.0 };
     // Los desplazamientos se miden en celdas y se pasan a fracción de baldosa
     // con el tamaño real: en fracción fija, una baldosa ancha movía la imagen
     // tres columnas de golpe.
@@ -87,7 +100,7 @@ pub(super) fn draw(app: &mut App, buf: &mut Buffer, area: Rect, pal: &Palette) {
     let snare_cells = snare * 0.7;
     let hat_cells = hat * 0.45;
 
-    let tile_h = match fx.mosaic_tile.as_str() {
+    let tile_h = match tile_cfg.as_str() {
         "small" => clip.height as f32 / 6.0,
         "large" => clip.height as f32 / 3.0,
         _ => clip.height as f32 / 4.5,

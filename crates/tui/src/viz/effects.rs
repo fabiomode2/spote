@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Los efectos. Mecanismos portados de `cli-viz` (spectrum bars, wave, circle,
 //! particles, flame, matrix, starfield, fractal, neural, pulsar, tunnel,
 //! spectro3d, scope, lcd, led, braille, floor), recoloreados con la paleta del
@@ -14,7 +13,6 @@ use spote_core::util::{mix, mix_oklab};
 
 const BLOCKS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 const SHADES: [char; 5] = [' ', '░', '▒', '▓', '█'];
-const DOTS: [char; 6] = ['·', '•', '∙', '◦', '○', '●'];
 
 /// Glifos Braille U+2800..U+28FF indexados por su máscara de 8 puntos. El
 /// índice 0 es un espacio: una celda sin puntos no llega a pintarse.
@@ -167,29 +165,12 @@ impl Default for Bars {
 }
 
 impl Effect for Bars {
+    #[cfg(test)]
     fn key(&self) -> &'static str {
         "bars"
     }
     fn name(&self) -> &'static str {
         "barras"
-    }
-
-    fn params(&mut self) -> &mut Params {
-        &mut self.params
-    }
-
-    fn handle_key(&mut self, key: char) -> bool {
-        match key {
-            'b' => {
-                self.boost = (self.boost + 0.15).min(3.0);
-                true
-            }
-            'B' => {
-                self.boost = (self.boost - 0.15).max(0.6);
-                true
-            }
-            _ => false,
-        }
     }
 
     fn frame(&mut self, layer: &mut Layer, ctx: &VizCtx) {
@@ -225,8 +206,7 @@ impl Effect for Bars {
                 mix_oklab(ctx.palette.ramp_at(hue), ctx.palette.accent, 0.15)
             })
             .collect();
-        for (i, base) in bases.iter().enumerate().take(count) {
-            let _ = base;
+        for (i, base) in bases.iter().copied().enumerate().take(count) {
             let t = i as f32 / count as f32;
             let band_index = (t.powf(1.35) * BANDS as f32).min(BANDS as f32 - 1.0);
             let value = (ctx.audio.band(band_index)
@@ -243,7 +223,6 @@ impl Effect for Bars {
             let x1 = (((i + 1) as f32 * width_per_bar).ceil() as i32).max(x0 + 1);
             for x in x0..x1 {
                 let full = height.floor() as i32;
-                let base = bases[i];
                 for row in 0..full {
                     let y = h - 1 - row;
                     let level = row as f32 / h as f32;
@@ -280,9 +259,7 @@ impl Effect for Bars {
         if ctx.audio.beat {
             let y = h - 1;
             for x in 0..layer.w as i32 {
-                let t = x as f32 / layer.w.max(1) as f32;
                 layer.put(x, y, '▁', ctx.shade(0.98), 0.35 * ctx.audio.beat_pulse);
-                let _ = t;
             }
         }
     }
@@ -307,16 +284,13 @@ impl Default for Wave {
 }
 
 impl Effect for Wave {
+    #[cfg(test)]
     fn key(&self) -> &'static str {
         "wave"
     }
     fn name(&self) -> &'static str {
         "onda"
     }
-    fn params(&mut self) -> &mut Params {
-        &mut self.params
-    }
-
     fn frame(&mut self, layer: &mut Layer, ctx: &VizCtx) {
         let (w, h) = (layer.w as i32, layer.h as i32);
         if w < 2 || h < 2 {
@@ -389,16 +363,13 @@ impl Default for Circle {
 }
 
 impl Effect for Circle {
+    #[cfg(test)]
     fn key(&self) -> &'static str {
         "circle"
     }
     fn name(&self) -> &'static str {
         "círculo"
     }
-    fn params(&mut self) -> &mut Params {
-        &mut self.params
-    }
-
     fn frame(&mut self, layer: &mut Layer, ctx: &VizCtx) {
         let (w, h) = (layer.w as i32, layer.h as i32);
         if w < 4 || h < 3 {
@@ -492,16 +463,13 @@ impl Default for Particles {
 }
 
 impl Effect for Particles {
+    #[cfg(test)]
     fn key(&self) -> &'static str {
         "particles"
     }
     fn name(&self) -> &'static str {
         "partículas"
     }
-    fn params(&mut self) -> &mut Params {
-        &mut self.params
-    }
-
     fn frame(&mut self, layer: &mut Layer, ctx: &VizCtx) {
         let (w, h) = (layer.w as f32, layer.h as f32);
         if w < 2.0 || h < 2.0 {
@@ -596,16 +564,13 @@ impl Default for Flame {
 }
 
 impl Effect for Flame {
+    #[cfg(test)]
     fn key(&self) -> &'static str {
         "flame"
     }
     fn name(&self) -> &'static str {
         "fuego"
     }
-    fn params(&mut self) -> &mut Params {
-        &mut self.params
-    }
-
     fn frame(&mut self, layer: &mut Layer, ctx: &VizCtx) {
         let (w, h) = (layer.w, layer.h);
         if w == 0 || h < 2 {
@@ -621,12 +586,10 @@ impl Effect for Flame {
             + ctx.audio.energy * 0.3)
             .clamp(0.0, 1.2);
         let last = (h - 1) as usize;
-        let mut consumed = 0.0;
         for x in 0..w as usize {
             let noise = self.rng.f32();
             let seed = (bass * (0.45 + noise * 0.7)).clamp(0.0, 1.0);
             self.heat[last * w as usize + x] = seed.clamp(0.0, 1.2);
-            consumed += seed;
         }
         let cooling = (0.86 - ctx.dt * 0.10).clamp(0.62, 0.94);
         for y in (0..h as usize - 1).rev() {
@@ -635,10 +598,19 @@ impl Effect for Flame {
                 let right = if x + 1 >= w as usize { x } else { x + 1 };
                 let below = (y + 1) * w as usize;
                 let row = y * w as usize;
+                // En la penúltima fila `y + 2` se sale del búfer: el `.min()`
+                // que había aquí no protegía de nada, leía la última celda del
+                // frame anterior y el fuego se alimentaba de sí mismo por el
+                // borde. Sin fila debajo, ese término es cero.
+                let below_below = if y + 2 < h as usize {
+                    self.heat[(y + 2) * w as usize + x] * 0.07
+                } else {
+                    0.0
+                };
                 let sum = self.heat[below + left] * 0.30
                     + self.heat[below + x] * 0.45
                     + self.heat[below + right] * 0.18
-                    + self.heat[((y + 2) * w as usize + x).min(self.heat.len() - 1)] * 0.07;
+                    + below_below;
                 self.heat[row + x] = (sum * cooling).min(1.2);
             }
         }
@@ -653,7 +625,6 @@ impl Effect for Flame {
                 layer.put(x as i32, y as i32, SHADES[index], color, value.min(1.0));
             }
         }
-        let _ = consumed;
     }
 }
 
@@ -694,16 +665,13 @@ impl Default for Matrix {
 }
 
 impl Effect for Matrix {
+    #[cfg(test)]
     fn key(&self) -> &'static str {
         "matrix"
     }
     fn name(&self) -> &'static str {
         "matrix"
     }
-    fn params(&mut self) -> &mut Params {
-        &mut self.params
-    }
-
     fn frame(&mut self, layer: &mut Layer, ctx: &VizCtx) {
         let (w, h) = (layer.w as usize, layer.h as f32);
         if w == 0 || h < 2.0 {
@@ -805,16 +773,13 @@ impl Default for Starfield {
 }
 
 impl Effect for Starfield {
+    #[cfg(test)]
     fn key(&self) -> &'static str {
         "starfield"
     }
     fn name(&self) -> &'static str {
         "estrellas"
     }
-    fn params(&mut self) -> &mut Params {
-        &mut self.params
-    }
-
     fn frame(&mut self, layer: &mut Layer, ctx: &VizCtx) {
         let (w, h) = (layer.w as f32, layer.h as f32);
         if w < 2.0 || h < 2.0 {
@@ -920,16 +885,13 @@ impl Default for Fractal {
 }
 
 impl Effect for Fractal {
+    #[cfg(test)]
     fn key(&self) -> &'static str {
         "fractal"
     }
     fn name(&self) -> &'static str {
         "fractal"
     }
-    fn params(&mut self) -> &mut Params {
-        &mut self.params
-    }
-
     fn frame(&mut self, layer: &mut Layer, ctx: &VizCtx) {
         let (w, h) = (layer.w, layer.h);
         if w < 4 || h < 2 {
@@ -1018,16 +980,13 @@ impl Default for Neural {
 }
 
 impl Effect for Neural {
+    #[cfg(test)]
     fn key(&self) -> &'static str {
         "neural"
     }
     fn name(&self) -> &'static str {
         "neural"
     }
-    fn params(&mut self) -> &mut Params {
-        &mut self.params
-    }
-
     fn frame(&mut self, layer: &mut Layer, ctx: &VizCtx) {
         let (w, h) = (layer.w, layer.h);
         if w < 6 || h < 3 {
@@ -1115,16 +1074,13 @@ impl Default for Pulsar {
 }
 
 impl Effect for Pulsar {
+    #[cfg(test)]
     fn key(&self) -> &'static str {
         "pulsar"
     }
     fn name(&self) -> &'static str {
         "púlsar"
     }
-    fn params(&mut self) -> &mut Params {
-        &mut self.params
-    }
-
     fn frame(&mut self, layer: &mut Layer, ctx: &VizCtx) {
         let (w, h) = (layer.w as f32, layer.h as f32);
         if w < 4.0 || h < 2.0 {
@@ -1196,16 +1152,13 @@ impl Default for Tunnel {
 }
 
 impl Effect for Tunnel {
+    #[cfg(test)]
     fn key(&self) -> &'static str {
         "tunnel"
     }
     fn name(&self) -> &'static str {
         "túnel"
     }
-    fn params(&mut self) -> &mut Params {
-        &mut self.params
-    }
-
     fn frame(&mut self, layer: &mut Layer, ctx: &VizCtx) {
         let (w, h) = (layer.w as f32, layer.h as f32);
         if w < 4.0 || h < 2.0 {
@@ -1259,16 +1212,13 @@ pub struct Spectro3d {
 
 
 impl Effect for Spectro3d {
+    #[cfg(test)]
     fn key(&self) -> &'static str {
         "spectro3d"
     }
     fn name(&self) -> &'static str {
         "espectro 3D"
     }
-    fn params(&mut self) -> &mut Params {
-        &mut self.params
-    }
-
     fn frame(&mut self, layer: &mut Layer, ctx: &VizCtx) {
         let (w, h) = (layer.w, layer.h);
         if w < 8 || h < 3 {
@@ -1317,7 +1267,6 @@ impl Effect for Spectro3d {
                 }
             }
         }
-        let _ = cx;
     }
 }
 
@@ -1576,16 +1525,13 @@ impl Scope {
 }
 
 impl Effect for Scope {
+    #[cfg(test)]
     fn key(&self) -> &'static str {
         "scope"
     }
     fn name(&self) -> &'static str {
         "osciloscopio"
     }
-    fn params(&mut self) -> &mut Params {
-        &mut self.params
-    }
-
     fn frame(&mut self, layer: &mut Layer, ctx: &VizCtx) {
         let (w, h) = (layer.w as i32, layer.h as i32);
         if w <= 0 || h <= 0 {
@@ -1702,16 +1648,13 @@ pub struct Lcd {
 
 
 impl Effect for Lcd {
+    #[cfg(test)]
     fn key(&self) -> &'static str {
         "lcd"
     }
     fn name(&self) -> &'static str {
         "lcd segmentado"
     }
-    fn params(&mut self) -> &mut Params {
-        &mut self.params
-    }
-
     fn frame(&mut self, layer: &mut Layer, ctx: &VizCtx) {
         let (w, h) = (layer.w as i32, layer.h as i32);
         if w <= 0 || h <= 0 {
@@ -1839,16 +1782,13 @@ fn draw_iso_labels(layer: &mut Layer, ctx: &VizCtx, w: i32, h: i32, count: usize
 }
 
 impl Effect for Led {
+    #[cfg(test)]
     fn key(&self) -> &'static str {
         "led"
     }
     fn name(&self) -> &'static str {
         "escalera led"
     }
-    fn params(&mut self) -> &mut Params {
-        &mut self.params
-    }
-
     fn frame(&mut self, layer: &mut Layer, ctx: &VizCtx) {
         let (w, h) = (layer.w as i32, layer.h as i32);
         if w <= 0 || h <= 0 {
@@ -1927,16 +1867,13 @@ pub struct BarsBraille {
 
 
 impl Effect for BarsBraille {
+    #[cfg(test)]
     fn key(&self) -> &'static str {
         "bars_braille"
     }
     fn name(&self) -> &'static str {
         "espectro braille"
     }
-    fn params(&mut self) -> &mut Params {
-        &mut self.params
-    }
-
     fn frame(&mut self, layer: &mut Layer, ctx: &VizCtx) {
         let (w, h) = (layer.w as i32, layer.h as i32);
         if w <= 0 || h <= 0 {
@@ -2017,16 +1954,13 @@ fn stage_span(w: i32, h: i32, y: i32) -> Option<(i32, i32)> {
 }
 
 impl Effect for Floor {
+    #[cfg(test)]
     fn key(&self) -> &'static str {
         "floor"
     }
     fn name(&self) -> &'static str {
         "escenario"
     }
-    fn params(&mut self) -> &mut Params {
-        &mut self.params
-    }
-
     fn frame(&mut self, layer: &mut Layer, ctx: &VizCtx) {
         let (w, h) = (layer.w as i32, layer.h as i32);
         if w < 4 || h < 3 {
@@ -2065,7 +1999,9 @@ impl Effect for Floor {
     }
 }
 
-/// Utilidad para tests: un frame con energía.
+/// Utilidad para tests: un frame con energía. Solo lo usa el módulo de tests
+/// de aquí abajo, así que no viaja en el binario.
+#[cfg(test)]
 pub fn test_audio(energy: f32) -> AudioFrame {
     let mut audio = AudioFrame::default();
     for (i, band) in audio.bands.iter_mut().enumerate() {
@@ -2105,7 +2041,6 @@ mod tests {
                 audio: &audio,
                 palette: &palette,
                 lut: super::super::shade_lut(&palette),
-                w: 80,
                 h: 12,
                 dt: 1.0 / 60.0,
                 time: 1.0,
@@ -2131,7 +2066,6 @@ mod tests {
                     audio: &audio,
                     palette: &palette,
                     lut: super::super::shade_lut(&palette),
-                    w,
                     h,
                     dt: 0.016,
                     time: 2.0,
@@ -2172,7 +2106,6 @@ mod tests {
             audio: &audio,
             palette: &palette,
             lut: crate::viz::shade_lut(&palette),
-            w,
             h,
             dt: 1.0 / 60.0,
             time: 1.0,
@@ -2202,7 +2135,6 @@ mod tests {
                 audio: frame,
                 palette: &palette,
                 lut: crate::viz::shade_lut(&palette),
-                w,
                 h,
                 dt: 1.0 / 60.0,
                 time,
@@ -2223,7 +2155,6 @@ mod tests {
             audio: &audio,
             palette: &palette,
             lut,
-            w: 80,
             h: 24,
             dt: 1.0 / 60.0,
             time: 1.0,
@@ -2241,7 +2172,6 @@ mod tests {
             audio: &audio,
             palette: &palette,
             lut,
-            w: 40,
             h: 4,
             dt: 1.0 / 60.0,
             time: 2.0,
@@ -2266,7 +2196,6 @@ mod tests {
                 audio: &audio,
                 palette: &palette,
                 lut: crate::viz::shade_lut(&palette),
-                w: 60,
                 h: 10,
                 dt: 1.0 / 240.0,
                 time: 5.0 + step as f32 * (1.0 / 240.0),
@@ -2292,7 +2221,6 @@ mod tests {
                 audio: &audio,
                 palette: &palette,
                 lut: crate::viz::shade_lut(&palette),
-                w: 40,
                 h: 8,
                 dt: 1.0 / 60.0,
                 time: step as f32 * 0.06,
@@ -2314,7 +2242,6 @@ mod tests {
             audio: &audio,
             palette: &palette,
             lut: crate::viz::shade_lut(&palette),
-            w: 40,
             h: 8,
             dt: 1.0 / 60.0,
             time: 1.0,
@@ -2355,7 +2282,6 @@ mod tests {
                     audio: &audio,
                     palette: &palette,
                     lut: crate::viz::shade_lut(&palette),
-                    w,
                     h,
                     dt: 1.0 / 60.0,
                     time: 3.0,
@@ -2393,7 +2319,6 @@ mod tests {
             audio: &audio,
             palette: &palette,
             lut: crate::viz::shade_lut(&palette),
-            w,
             h,
             dt: 1.0 / 60.0,
             time: 2.0,
@@ -2423,7 +2348,6 @@ mod tests {
             audio: &audio,
             palette: &palette,
             lut: crate::viz::shade_lut(&palette),
-            w,
             h,
             dt: 1.0 / 60.0,
             time: 1.0,
@@ -2465,7 +2389,6 @@ mod tests {
             audio: &audio,
             palette: &palette,
             lut: crate::viz::shade_lut(&palette),
-            w,
             h,
             dt: 1.0 / 60.0,
             time: 1.5,

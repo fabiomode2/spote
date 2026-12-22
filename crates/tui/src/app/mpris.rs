@@ -30,7 +30,7 @@ impl App {
                             worker.send(SystemCommand::Play);
                         }
                     } else if !self.now.playing && self.now.track.is_some() {
-                        self.toggle_play();
+                        self.toggle_play_command();
                     }
                 }
                 MprisCommand::Pause => {
@@ -39,7 +39,7 @@ impl App {
                             worker.send(SystemCommand::Pause);
                         }
                     } else if self.now.playing {
-                        self.toggle_play();
+                        self.toggle_play_command();
                     }
                 }
                 MprisCommand::PlayPause => {
@@ -48,7 +48,7 @@ impl App {
                             worker.send(SystemCommand::PlayPause);
                         }
                     } else if self.now.track.is_some() {
-                        self.toggle_play();
+                        self.toggle_play_command();
                     }
                 }
                 MprisCommand::Next => self.next_track(),
@@ -79,7 +79,7 @@ impl App {
                         self.set_status("detenido");
                     } else {
                         if self.now.playing {
-                            self.toggle_play();
+                            self.toggle_play_command();
                         }
                         self.seek_to(0);
                     }

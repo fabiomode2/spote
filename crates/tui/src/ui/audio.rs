@@ -958,12 +958,12 @@ pub(super) fn draw_audio_overlay(app: &mut App, buf: &mut Buffer, layout: &Layou
         Alignment::Left,
     );
     ry += 1;
-    draw_hbar(
+    audio_gauge(
         app,
         buf,
+        pal,
         Rect::new(right_x + 1, ry, right_w.saturating_sub(2).min(20), 1),
         cfg.preamp_db / 12.0,
-        pal,
         Action::AudioPreamp,
     );
     ry += 2;
@@ -1015,12 +1015,12 @@ pub(super) fn draw_audio_overlay(app: &mut App, buf: &mut Buffer, layout: &Layou
         Alignment::Left,
     );
     ry += 1;
-    draw_hbar(
+    audio_gauge(
         app,
         buf,
+        pal,
         Rect::new(right_x + 1, ry, right_w.saturating_sub(2).min(20), 1),
         cfg.normalizer_strength,
-        pal,
         Action::AudioStrength,
     );
     ry += 2;
@@ -1074,32 +1074,4 @@ fn preset_name(bands: &[f32; 10]) -> &'static str {
         .find(|(_, values)| values == bands)
         .map(|(name, _)| *name)
         .unwrap_or("custom")
-}
-
-fn draw_hbar(
-    app: &mut App,
-    buf: &mut Buffer,
-    rect: Rect,
-    ratio: f32,
-    pal: &Palette,
-    action: Action,
-) {
-    let ratio = ratio.clamp(0.0, 1.0);
-    let fill = (ratio * rect.width as f32).round() as u16;
-    for x in 0..rect.width {
-        let ch = if x < fill { "━" } else { "─" };
-        put(
-            buf,
-            rect.x + x,
-            rect.y,
-            ch,
-            color(if x < fill {
-                pal.primary
-            } else {
-                pal.border_dim
-            }),
-            None,
-        );
-    }
-    app.hit.add(rect, action);
 }

@@ -7,6 +7,7 @@ use std::sync::mpsc::Receiver;
 
 use futures_util::{SinkExt, StreamExt};
 use spote_core::config::ServerCfg;
+use spote_core::util::now_ms;
 use spote_protocol::{
     encode_line, ChatMsg, ClientMsg, ControlAction, CreateRoomRequest, LoginRequest, LoginResponse,
     Presence, QueueItem, Room, RoomState, ServerMsg, TimeResponse, TrackRef, User,
@@ -826,13 +827,6 @@ async fn estimate_clock(client: &reqwest::Client, base: &str, client_key: &str) 
         }
     }
     best.map(|(_, offset)| offset)
-}
-
-fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 fn hostname() -> String {

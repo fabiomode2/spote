@@ -14,7 +14,6 @@ use crate::app::{
     Action, App, LibFilter, Overlay, Pane, SocialPeopleMode, Tab, ThumbMode, ToastKind,
 };
 use crate::theme::ease_out_cubic;
-use crate::viz::Blend;
 
 mod albums;
 mod art;
@@ -196,7 +195,7 @@ fn draw_frame(app: &mut App, buf: &mut Buffer, area: Rect) {
             // Capa opaca: el gradiente del efecto sustituye al fondo. Es la
             // que da más contraste (y la más barata: no hay mosaico que
             // componer).
-            blit_viz_cover(app, buf, viz_rect, 0, 1.0, VIZ_SCALE);
+            blit_viz(app, buf, viz_rect, 0, 1.0, 1.0, VIZ_SCALE);
         } else if zen {
             // Original: tinta al 95 % y el mosaico asomando entre los trazos.
             blit_viz(app, buf, viz_rect, 0, 0.95, 0.0, VIZ_SCALE);
@@ -209,7 +208,7 @@ fn draw_frame(app: &mut App, buf: &mut Buffer, area: Rect) {
             } else {
                 0.82
             };
-            blit_viz_cover(app, buf, viz_rect, 0, bg_amount, VIZ_SCALE);
+            blit_viz(app, buf, viz_rect, 0, 1.0, bg_amount, VIZ_SCALE);
         } else {
             blit_viz(app, buf, viz_rect, 0, 0.32, 0.10, VIZ_SCALE);
         }
@@ -1133,20 +1132,10 @@ mod tests {
         (app, buf)
     }
 
-    /// App con HOME temporal: `App::new` abre la base de datos y crea carpetas.
-    /// El turno (`MutexGuard`) va con el App: `SPOTE_HOME` es global y sin él
-    /// dos tests acaban compartiendo base de datos.
+    /// App con HOME temporal. El fixture vive en `test_support` porque ahora
+    /// también lo usan los tests de teclado.
     fn test_app(name: &str) -> (App, std::sync::MutexGuard<'static, ()>) {
-        let lock = crate::test_support::home_lock();
-        let home = std::env::temp_dir().join(format!("spote-{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&home).unwrap();
-        std::env::set_var("SPOTE_HOME", &home);
-        // Los workers crean clientes HTTP y sin proveedor de cripto panican.
-        spote_core::crypto::install();
-        let mut cfg = spote_core::config::Config::default();
-        cfg.server.url.clear();
-        cfg.ui.viz_enabled = false;
-        (App::new(cfg).unwrap(), lock)
+        crate::test_support::app(name)
     }
 
     fn buffer_rows(buf: &Buffer) -> Vec<String> {
@@ -1312,6 +1301,14 @@ mod tests {
                         color(side::viz_lit(src.fg)),
                         "la celda {x},{y} no lleva el glifo del efecto"
                     );
+                    // El fondo del canvas va también bajo el glifo: si no, la
+                    // celda se queda con el color del frame anterior y el
+                    // efecto se ve con huecos.
+                    assert_eq!(
+                        buf[(x, y)].bg,
+                        color(app.viz.output.base_bg(y)),
+                        "la celda {x},{y} no pinta el fondo bajo el glifo"
+                    );
                 }
             }
         }
@@ -1322,6 +1319,7 @@ mod tests {
     #[test]
     fn zen_original_keeps_the_backdrop_behind_the_ink() {
         let (app, buf) = zen_frame_style(80, 24, "original");
+        let mut glyphs = 0;
         for y in 0..20u16 {
             for x in 0..80u16 {
                 let src = app
@@ -1329,6 +1327,13 @@ mod tests {
                     .output
                     .get(i32::from(x), i32::from(y))
                     .expect("celda del canvas");
+                // En este estilo el canvas no pinta fondo: las celdas vacías
+                // dejan intacto el glifo del mosaico que haya debajo, así que
+                // solo se comprueba la tinta de los trazos de verdad.
+                if src.ch == ' ' || src.alpha <= 0.01 {
+                    continue;
+                }
+                glyphs += 1;
                 let under = rgb_of(buf[(x, y)].bg);
                 assert_eq!(
                     buf[(x, y)].fg,
@@ -1337,6 +1342,7 @@ mod tests {
                 );
             }
         }
+        assert!(glyphs > 0, "el efecto no pintó ni un trazo");
     }
 
     /// El mosaico se ve entre los trazos: una celda vacía del canvas no puede
@@ -1422,5 +1428,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Compositor en modo cover: el degradado del canvas tiene que pintar la
+    /// celda entera (también bajo los glifos) y la tinta se compone contra él.
+    /// Antes se quedaba el fondo del frame anterior y los trazos salían
+    /// apagados: era el "se ve decolorado" del efecto a pantalla completa.
+    #[test]
+    fn cover_blit_pinta_el_fondo_del_canvas_bajo_los_glifos() {
+        let (mut app, _lock) = test_app("cover-blit");
+        let rect = Rect::new(0, 0, 2, 1);
+        // Canvas: una celda con glifo y otra vacía, con el degradado del fondo.
+        app.viz.output = crate::viz::Layer::new(2, 1);
+        app.viz.output.row_bg[0] = (40, 30, 70);
+        app.viz.output.put(0, 0, '\u{2588}', (200, 180, 255), 0.5);
+        app.viz.output.put(1, 0, ' ', (40, 30, 70), 1.0);
+        // Buffer como lo deja el frame anterior: fondo de la paleta.
+        let mut buf = Buffer::empty(rect);
+        for x in 0..2u16 {
+            buf[(x, 0)].set_bg(Color::Rgb(11, 11, 16));
+            buf[(x, 0)].set_fg(Color::Rgb(11, 11, 16));
+        }
+        side::blit_viz(&app, &mut buf, rect, 0, 1.0, 1.0, 1);
+        assert_eq!(
+            buf[(0, 0)].bg,
+            Color::Rgb(40, 30, 70),
+            "el glifo conserva el fondo del frame anterior"
+        );
+        // La tinta se mezcla contra el degradado recién pintado, no contra el
+        // negro que hubiera en el buffer.
+        assert_eq!(
+            buf[(0, 0)].fg,
+            color(mix(
+                (40, 30, 70),
+                side::viz_lit((200, 180, 255)),
+                side::viz_ink(0.5, 1.0)
+            ))
+        );
     }
 }

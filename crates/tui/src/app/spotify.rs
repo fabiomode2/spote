@@ -127,9 +127,10 @@ impl App {
             // debe seguir teniendo sus 1,5 s de protección.
             expect.at = Instant::now();
         }
-        self.follow_expect
-            .as_mut()
-            .expect("follow_expect acaba de crearse")
+        // `get_or_insert_with` en vez de `expect`: si el invariante de arriba
+        // cambiara, el panic se llevaba por delante el hilo del worker de
+        // Spotify en vez de solo perder una expectativa.
+        self.follow_expect.get_or_insert_with(FollowExpect::new)
     }
 
     pub(super) fn apply_spotify(&mut self, mut state: SystemMediaState) {

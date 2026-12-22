@@ -335,7 +335,7 @@ fn draw_artist(app: &mut App, buf: &mut Buffer, area: Rect, pal: &Palette) {
     if show_image {
         let image = Rect::new(area.x, area.y, image_w, image_h);
         if let Some(art) = app.artist_art.as_ref().filter(|art| !art.is_empty()) {
-            draw_cached_art(buf, image, art, pal, true);
+            blit_art(buf, image, art, true, pal);
         } else {
             art_placeholder(buf, image, pal, &profile.name);
         }
@@ -917,11 +917,7 @@ fn draw_album(app: &mut App, buf: &mut Buffer, area: Rect, pal: &Palette) {
         let ready = page
             .tracks
             .iter()
-            .filter(|track| {
-                app.lib
-                    .local_path(&track.key)
-                    .is_some_and(|path| path.exists())
-            })
+            .filter(|track| app.lib.local_path(&track.key).is_some())
             .count();
         let mut parts: Vec<(String, Rgb)> = Vec::new();
         if let Some(year) = page.release_date.as_deref().and_then(year_of) {
@@ -1055,10 +1051,9 @@ fn draw_album_tracks(app: &mut App, buf: &mut Buffer, area: Rect, pal: &Palette,
             fill(buf, row, pal.surface_alt);
         }
 
-        let ready = app
-            .lib
-            .local_path(&track.key)
-            .is_some_and(|path| path.exists());
+        // `local_path` ya filtra con `exists()`; repetirlo aquí costaba un stat
+        // extra por pista y por frame.
+        let ready = app.lib.local_path(&track.key).is_some();
         let playing = app
             .now
             .track

@@ -157,8 +157,7 @@ pub(super) fn draw_settings(app: &mut App, buf: &mut Buffer, layout: &Layout, pa
 
     let mut y = list_top;
     let mut rows_drawn = 0usize;
-    for (position, item) in items.iter().enumerate().skip(first) {
-        let _ = position;
+    for item in items.iter().skip(first) {
         let h = height(item);
         if y + h > list_bottom {
             break;

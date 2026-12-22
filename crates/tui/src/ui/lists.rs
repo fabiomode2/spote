@@ -1247,18 +1247,20 @@ pub(super) fn draw_room(app: &mut App, buf: &mut Buffer, layout: &Layout, pal: &
         app.hit.add(row, Action::JoinRoom(index));
         y += 1;
     }
-    // Acciones de la lista de salas.
+    // Acciones de la lista de salas. El ancho se mide en caracteres, no en
+    // bytes: `"a añadir amigo"` son 15 bytes y 14 celdas, y con `len()` el
+    // hitbox se comía la celda de al lado (y robaba su clic).
     let new_label = "n nueva sala";
     put(buf, inner.x, y, new_label, color(pal.primary), None);
     app.hit.add(
-        Rect::new(inner.x, y, new_label.len() as u16, 1),
+        Rect::new(inner.x, y, new_label.chars().count() as u16, 1),
         Action::NewRoom,
     );
     let friend_label = "a añadir amigo";
-    let friend_x = inner.x + new_label.len() as u16 + 3;
+    let friend_x = inner.x + new_label.chars().count() as u16 + 3;
     put(buf, friend_x, y, friend_label, color(pal.secondary), None);
     app.hit.add(
-        Rect::new(friend_x, y, friend_label.len() as u16, 1),
+        Rect::new(friend_x, y, friend_label.chars().count() as u16, 1),
         Action::AddFriendPicker,
     );
     y += 2;
@@ -1351,30 +1353,39 @@ pub(super) fn draw_room(app: &mut App, buf: &mut Buffer, layout: &Layout, pal: &
         y += 1;
         // Acciones de la sala. Se dibujan como enlaces: cada trozo registra
         // su rect para que el ratón haga lo mismo que la tecla.
+        // Anchos en caracteres: el texto se pinta por celdas y `len()` cuenta
+        // bytes, así que un enlace con acentos descolocaba el siguiente y su
+        // hitbox se quedaba con el clic de al lado.
         let mut ax = inner.x;
         if app.is_room_host() {
             let invite = "i invitar";
             put(buf, ax, y, invite, color(pal.secondary), None);
             app.hit.add(
-                Rect::new(ax, y, invite.len() as u16, 1),
+                Rect::new(ax, y, invite.chars().count() as u16, 1),
                 Action::InvitePicker,
             );
-            ax += invite.len() as u16 + 2;
+            ax += invite.chars().count() as u16 + 2;
             let kick = "x expulsar";
             put(buf, ax, y, kick, color(pal.warn), None);
-            app.hit
-                .add(Rect::new(ax, y, kick.len() as u16, 1), Action::KickPicker);
-            ax += kick.len() as u16 + 2;
+            app.hit.add(
+                Rect::new(ax, y, kick.chars().count() as u16, 1),
+                Action::KickPicker,
+            );
+            ax += kick.chars().count() as u16 + 2;
         }
         let chat = "t chat";
         put(buf, ax, y, chat, color(pal.primary), None);
-        app.hit
-            .add(Rect::new(ax, y, chat.len() as u16, 1), Action::OpenChat);
-        ax += chat.len() as u16 + 2;
+        app.hit.add(
+            Rect::new(ax, y, chat.chars().count() as u16, 1),
+            Action::OpenChat,
+        );
+        ax += chat.chars().count() as u16 + 2;
         let leave = "L salir";
         put(buf, ax, y, leave, color(pal.dim), None);
-        app.hit
-            .add(Rect::new(ax, y, leave.len() as u16, 1), Action::LeaveRoom);
+        app.hit.add(
+            Rect::new(ax, y, leave.chars().count() as u16, 1),
+            Action::LeaveRoom,
+        );
         y += 1;
         if let Some(room) = &app.room {
             if let Some(last) = app

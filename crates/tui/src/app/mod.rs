@@ -50,6 +50,8 @@ mod nav;
 mod palette;
 mod wrapped;
 pub use keymap::help_sections;
+/// Reexportado para `ui/`: la única copia del reloj vive en `core::util`.
+pub use spote_core::util::now_ms;
 mod lyrics_search;
 mod playlists;
 mod settings;
@@ -136,15 +138,13 @@ impl Tab {
     }
 
     pub fn index(self) -> usize {
-        match self {
-            Self::Now => 0,
-            Self::Search => 1,
-            Self::Library => 2,
-            Self::Audio => 3,
-            Self::Albums => 4,
-            Self::Room => 5,
-            Self::Settings => 6,
-        }
+        // Derivado de `ALL`: con el `match` a mano, insertar una pestaña en
+        // medio dejaba `next`/`prev` navegando por índices que ya no eran los
+        // suyos, y nada avisaba en compilación.
+        Tab::ALL
+            .iter()
+            .position(|tab| *tab == self)
+            .unwrap_or(0)
     }
 }
 
@@ -2555,14 +2555,26 @@ impl App {
         }
     }
 
+    /// Play/pausa desde la tecla (y solo desde la tecla).
+    ///
+    /// Autorepeat del teclado: el terminal puede mandar varias pulsaciones de
+    /// espacio al mantener la tecla. Sin esta puerta, la pausa rebota
+    /// (pausa → play → pausa) y parece que va con retraso.
     pub fn toggle_play(&mut self) {
-        // Autorepeat del teclado: el terminal puede mandar varias pulsaciones
-        // de espacio al mantener la tecla. Sin esta puerta, la pausa rebota
-        // (pausa → play → pausa) y parece que va con retraso.
         if self.play_toggle_at.elapsed() < Duration::from_millis(180) {
             return;
         }
         self.play_toggle_at = Instant::now();
+        self.toggle_play_command();
+    }
+
+    /// Play/pausa sin debounce, para órdenes explícitas: MPRIS, el mini, el
+    /// clic en el botón y la sincronización de sala.
+    ///
+    /// Una orden así no puede venir del autorepeat, y colarla por la puerta de
+    /// 180 ms hacía que se la comiera el toggle anterior: el botón de otro
+    /// reproductor «no hacía nada» justo después de pulsar espacio.
+    pub fn toggle_play_command(&mut self) {
         if self.follow_spotify {
             if let Some(worker) = &self.spotify_worker {
                 worker.send(SystemCommand::PlayPause);
@@ -2952,22 +2964,16 @@ impl App {
             self.toast("el bucle no se controla en modo Spotify", ToastKind::Warn);
             return;
         }
-        self.repeat_mode = if self.repeat_mode == RepeatMode::One {
+        // Una sola ruta para el bucle: `set_repeat_mode` deja `loop_file`, el
+        // mpv, la config y (en Spotify) `follow_expect` y el worker en el mismo
+        // sitio. Aquí se reescribía el `match` a mano, así que este atajo se
+        // saltaba las tres cosas.
+        let mode = if self.repeat_mode == RepeatMode::One {
             RepeatMode::Off
         } else {
             RepeatMode::One
         };
-        self.loop_file = self.repeat_mode == RepeatMode::One;
-        self.cfg.playback.repeat = match self.repeat_mode {
-            RepeatMode::Off => "off",
-            RepeatMode::All => "all",
-            RepeatMode::One => "one",
-        }
-        .to_string();
-        self.save_config();
-        if let Some(player) = &self.player {
-            player.set_loop(self.loop_file);
-        }
+        self.set_repeat_mode(mode);
         self.toast(
             if self.loop_file {
                 "bucle: una canción"
@@ -3903,8 +3909,9 @@ impl App {
     }
 
     /// ¿Hay algo que pueda cambiar en pantalla sin que el usuario toque nada?
-    /// Con `false` el bucle pasa a 10 Hz: sigue dibujando (los efectos en
-    /// pausa van a ese ritmo) pero no repinta 60 veces por segundo en balde.
+    /// Con `false` el bucle pasa a 20 Hz (`IDLE_POLL`, 50 ms): sigue dibujando
+    /// (los efectos en pausa van a ese ritmo) pero no repinta 60 veces por
+    /// segundo en balde.
     pub fn animating(&self) -> bool {
         self.now.playing
             || self.now.loading
@@ -5186,7 +5193,10 @@ impl App {
         }
         if state.playing != self.now.playing {
             self.applying_remote = true;
-            self.toggle_play();
+            // Orden explícita de la sala: con el debounce de la tecla, una
+            // sincronización que llegara 180 ms después de un espacio se
+            // descartaba y la sala se quedaba desincronizada.
+            self.toggle_play_command();
             self.applying_remote = false;
         }
     }
@@ -6046,14 +6056,6 @@ impl App {
     }
 }
 
-/// Reloj del cliente en ms desde epoch.
-pub fn now_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as i64)
-        .unwrap_or(0)
-}
-
 impl Tab {
     fn next(self) -> Self {
         let index = (self.index() + 1) % Tab::ALL.len();
@@ -6139,6 +6141,15 @@ fn search_item_from_spotify(track: spote_core::spotify_api::SpotifyTrack) -> Sea
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tab_index_matches_all_order() {
+        // `next`/`prev` navegan con este índice: si `index` y `ALL` se
+        // separan, la barra de pestañas salta a cualquier sitio.
+        for (position, tab) in Tab::ALL.iter().enumerate() {
+            assert_eq!(tab.index(), position, "{tab:?} no está en su sitio");
+        }
+    }
 
     #[test]
     fn tab_cycles_in_both_directions() {

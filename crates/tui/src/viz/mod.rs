@@ -1,8 +1,6 @@
-#![allow(dead_code)]
 //! Composición de visualizadores: capas con blend modes sobre un canvas de
 //! celdas RGB. Portado (no copiado) de los efectos de `cli-viz`.
 
-mod dots;
 mod effects;
 
 pub use effects::{effect_by_key, EffectKind};
@@ -34,14 +32,23 @@ pub struct Layer {
     pub w: u16,
     pub h: u16,
     pub cells: Vec<Cell>,
+    /// Fondo propio del canvas (el degradado de la paleta), una entrada por
+    /// fila. El compositor lo necesita para pintar la celda entera cuando el
+    /// efecto va opaco: sin él, un glifo se mezclaba contra lo que hubiera
+    /// debajo en el buffer (el frame anterior) y salía apagado.
+    pub row_bg: Vec<Rgb>,
 }
 
 impl Layer {
+    /// Solo lo usan los tests: el binario crea los canvas con `default()` y
+    /// `resize()`.
+    #[cfg(test)]
     pub fn new(w: u16, h: u16) -> Self {
         Self {
             w,
             h,
             cells: vec![Cell::default(); w as usize * h as usize],
+            row_bg: vec![(0, 0, 0); h as usize],
         }
     }
 
@@ -51,7 +58,14 @@ impl Layer {
             self.h = h;
             self.cells.clear();
             self.cells.resize(w as usize * h as usize, Cell::default());
+            self.row_bg.clear();
+            self.row_bg.resize(h as usize, (0, 0, 0));
         }
+    }
+
+    /// Fondo del canvas en la fila `y` (negro si no hay).
+    pub fn base_bg(&self, y: u16) -> Rgb {
+        self.row_bg.get(y as usize).copied().unwrap_or((0, 0, 0))
     }
 
     pub fn clear(&mut self) {
@@ -89,10 +103,6 @@ impl Layer {
     /// Carácter en (x,y), espacio si está fuera.
     pub fn ch_at(&self, x: i32, y: i32) -> char {
         self.get(x, y).map(|c| c.ch).unwrap_or(' ')
-    }
-
-    pub fn blit_char(&mut self, x: i32, y: i32, ch: char, fg: Rgb, alpha: f32) {
-        self.put(x, y, ch, fg, alpha);
     }
 
     /// Línea de Bresenham (para estelas y aristas).
@@ -133,6 +143,9 @@ pub enum Blend {
     Add,
     Screen,
     Multiply,
+    /// Sin preset que lo use todavía; se queda porque `label()` y los tests lo
+    /// cubren.
+    #[allow(dead_code)]
     Overlay,
 }
 
@@ -180,7 +193,9 @@ pub enum Mask {
     Radial(f32),
     /// Arriba transparente, abajo opaco.
     Bottom,
-    /// Solo una banda vertical del canvas (0..1, 0..1).
+    /// Solo una banda vertical del canvas (0..1, 0..1). Sin preset que la use
+    /// todavía; se queda porque `label()` y los tests la cubren.
+    #[allow(dead_code)]
     Band(f32, f32),
 }
 
@@ -255,21 +270,12 @@ pub struct VizCtx<'a> {
     pub palette: &'a Palette,
     /// Rampa de la paleta ya muestreada (0..1 → color).
     pub lut: [Rgb; SHADE_STEPS],
-    pub w: u16,
     pub h: u16,
     pub dt: f32,
     pub time: f32,
 }
 
 impl VizCtx<'_> {
-    pub fn aspect(&self) -> f32 {
-        if self.h == 0 {
-            1.0
-        } else {
-            self.w as f32 / (self.h as f32 * 2.0)
-        }
-    }
-
     /// Rama de la rampa de la paleta, con `t` 0..1.
     #[inline]
     pub fn shade(&self, t: f32) -> Rgb {
@@ -280,15 +286,13 @@ impl VizCtx<'_> {
 }
 
 pub trait Effect: Send {
+    /// Solo lo usan los tests (comprobar que `effect_by_key` registra cada
+    /// efecto con su clave); el binario no pregunta la clave a la instancia.
+    #[cfg(test)]
     fn key(&self) -> &'static str;
     fn name(&self) -> &'static str;
     /// Un frame completo: actualiza estado y dibuja en `layer`.
     fn frame(&mut self, layer: &mut Layer, ctx: &VizCtx);
-    fn params(&mut self) -> &mut Params;
-    /// Teclas propias del efecto (opcional). Devuelve true si la consumió.
-    fn handle_key(&mut self, _key: char) -> bool {
-        false
-    }
 }
 
 /// Una capa del compositor.
@@ -495,6 +499,10 @@ impl Viz {
         "clean", "aurora", "bloom", "inferno", "crt", "lcd", "rack", "braille", "stage",
     ];
 
+    /// Recorrido de `STRIP`. Hoy solo lo ejercitan los tests: la rotación de
+    /// verdad la lleva `DEFAULT_ROTATION` desde `app`, así que estas tres no
+    /// viajan en el binario.
+    #[cfg(test)]
     fn strip_index(&self) -> usize {
         Self::STRIP
             .iter()
@@ -502,6 +510,7 @@ impl Viz {
             .unwrap_or(0)
     }
 
+    #[cfg(test)]
     pub fn next_preset(&mut self) {
         let next = (self.strip_index() + 1) % Self::STRIP.len();
         let index = PRESETS
@@ -511,6 +520,7 @@ impl Viz {
         self.set_preset(index);
     }
 
+    #[cfg(test)]
     pub fn prev_preset(&mut self) {
         let prev = (self.strip_index() + Self::STRIP.len() - 1) % Self::STRIP.len();
         let index = PRESETS
@@ -540,34 +550,26 @@ impl Viz {
         }
     }
 
-    pub fn layer_summary(&self) -> String {
-        self.layers
-            .iter()
-            .enumerate()
-            .map(|(i, layer)| {
-                format!(
-                    "{}{} {}",
-                    i + 1,
-                    if layer.enabled { "" } else { "·" },
-                    layer.effect.name()
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("  ")
-    }
-
     /// Composición de todas las capas activas en `output`.
     pub fn render(&mut self, w: u16, h: u16, audio: &AudioFrame, palette: &Palette, dt: f32) {
         self.time += dt;
         self.output.resize(w, h);
         self.scratch.resize(w, h);
-        // Fondo: gradiente vertical de la paleta, muy tenue.
+        // Fondo: gradiente vertical de la paleta, muy tenue. Se guarda en
+        // `row_bg` para que el compositor pinte la celda entera (también bajo
+        // los glifos) con el color del efecto y no con el del frame anterior.
         for y in 0..h {
             let t = y as f32 / (h.max(2) - 1) as f32;
             let color = palette.ramp_at(0.10 + t * 0.06);
-            for x in 0..w {
-                self.output.put(x as i32, y as i32, ' ', color, 1.0);
-            }
+            self.output.row_bg[y as usize] = color;
+            let cell = Cell {
+                ch: ' ',
+                fg: color,
+                alpha: 1.0,
+            };
+            let start = y as usize * w as usize;
+            let row = &mut self.output.cells[start..start + w as usize];
+            row.fill(cell);
         }
         if self.paused || w == 0 || h == 0 {
             return;
@@ -577,7 +579,6 @@ impl Viz {
             audio,
             palette,
             lut: shade_lut(palette),
-            w,
             h,
             dt,
             time: self.time,
@@ -609,12 +610,6 @@ impl Viz {
                 dst.alpha = dst.alpha.max(amount);
             }
         }
-    }
-
-    pub fn handle_key(&mut self, key: char) -> bool {
-        self.layers
-            .iter_mut()
-            .any(|layer| layer.effect.handle_key(key))
     }
 }
 
@@ -675,15 +670,6 @@ impl Rng {
     #[inline]
     pub fn chance(&mut self, p: f32) -> bool {
         self.f32() < p
-    }
-
-    #[inline]
-    pub fn sign(&mut self) -> f32 {
-        if self.f32() < 0.5 {
-            -1.0
-        } else {
-            1.0
-        }
     }
 }
 

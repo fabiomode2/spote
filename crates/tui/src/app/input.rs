@@ -428,6 +428,10 @@ impl App {
                     }
                 }
             }
+            // `L` de letra: la búsqueda manual con candidatos vivía en `b`,
+            // que ahora es el fondo del visualizador. Solo en «ahora», que es
+            // donde la letra existe; en la sala sigue siendo «salir».
+            KeyCode::Char('L') if self.tab == Tab::Now => self.open_lyrics_search(),
             KeyCode::Char('L') => self.leave_room(),
             KeyCode::Char('c') if !upper => {
                 self.center_focus = if self.center_focus == CenterFocus::Art {
@@ -631,15 +635,27 @@ impl App {
                 self.remove_library_selected()
             }
             KeyCode::Char('x') if !upper => self.remove_queue_selected(),
-            KeyCode::Char('z') => self.list_cards = !self.list_cards,
+            KeyCode::Char('z') => {
+                let on = !self.list_cards;
+                self.set_list_cards(on);
+                self.save_config();
+            }
             KeyCode::Char('b') => {
-                if self.tab == Tab::Now && self.center_focus == CenterFocus::Lyrics {
-                    self.open_lyrics_search();
-                } else if self.tab == Tab::Now && self.center_focus == CenterFocus::Art {
-                    self.open_cover_search();
-                } else {
-                    self.viz_background = !self.viz_background;
-                }
+                // Una tecla, un significado: el fondo del visualizador. Antes
+                // `b` abría el buscador de letra o de portada según el foco
+                // del panel central, así que dejaba de funcionar en cuanto
+                // tocabas `l` o `c` (y el cambio ni se guardaba).
+                let on = !self.viz_background;
+                self.set_viz_background(on);
+                self.save_config();
+                self.toast(
+                    if on {
+                        "visualizador de fondo"
+                    } else {
+                        "visualizador en su franja"
+                    },
+                    ToastKind::Info,
+                );
             }
             KeyCode::Char('B') => self.open_cover_search(),
             KeyCode::Char('r') => {
@@ -698,5 +714,53 @@ impl App {
             KeyCode::F(2) => self.start_harvest(),
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    /// `b` es el fondo del visualizador y solo eso: antes abría el buscador de
+    /// letra o de portada según el foco del panel central, así que dejaba de
+    /// alternar el fondo en cuanto tocabas `l` o `c`, y el cambio no se
+    /// guardaba en la config.
+    #[test]
+    fn b_alterna_el_fondo_y_lo_guarda_con_cualquier_foco() {
+        let (mut app, _lock) = crate::test_support::app("tecla-b");
+        app.tab = Tab::Now;
+        app.now.track = Some(spote_protocol::TrackRef::new("isrc:B", "Tema", "Artista"));
+        for focus in [CenterFocus::Normal, CenterFocus::Art, CenterFocus::Lyrics] {
+            app.center_focus = focus;
+            let before = app.viz_background;
+            press(&mut app, KeyCode::Char('b'));
+            assert_ne!(app.viz_background, before, "b no alternó el fondo: {focus:?}");
+            assert_eq!(
+                app.cfg.ui.viz_background, app.viz_background,
+                "el cambio no llegó a la config: {focus:?}"
+            );
+            assert!(
+                app.lyrics_search.is_none() && app.cover_search.is_none(),
+                "b abrió un buscador en vez de tocar el fondo: {focus:?}"
+            );
+        }
+    }
+
+    /// La búsqueda manual de letra se muda a `⇧L`, que en «ahora» no pisa nada.
+    #[test]
+    fn shift_l_abre_la_busqueda_manual_de_letra() {
+        let (mut app, _lock) = crate::test_support::app("tecla-shift-l");
+        app.tab = Tab::Now;
+        app.now.track = Some(spote_protocol::TrackRef::new("isrc:L", "Tema", "Artista"));
+        press(&mut app, KeyCode::Char('L'));
+        assert!(
+            app.lyrics_search.is_some(),
+            "⇧L no abrió la búsqueda manual de letra"
+        );
     }
 }
