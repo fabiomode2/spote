@@ -254,12 +254,23 @@ impl Default for Params {
 /// cuantiza a esta tabla una vez por frame. A 96 pasos no se ve el escalón.
 pub const SHADE_STEPS: usize = 96;
 
+/// Techo de la rampa que puede alcanzar la tinta de un efecto.
+///
+/// Los tres últimos pasos de la rampa están mezclados hacia `text` (casi
+/// blanco) porque el dither de la portada los necesita para el detalle fino.
+/// Usados como tinta, los efectos se lavaban: el braille y el VU pintaban sus
+/// picos en la parada 0.92-0.95, que es `text` teñido, y una pantalla llena de
+/// eso se lee como un velo blanquecino. La tinta se queda en la parte
+/// saturada de la rampa, que termina en `secondary` (paso 8 de 12).
+pub const INK_TOP: f32 = 0.72;
+
 /// Rampa de la paleta muestreada para el compositor. La usan el render y los
 /// tests de efectos; `ramp_at` interpola en OKLab y por celda es caro.
 pub fn shade_lut(palette: &Palette) -> [Rgb; SHADE_STEPS] {
     let mut lut = [palette.bg; SHADE_STEPS];
     for (index, slot) in lut.iter_mut().enumerate() {
-        *slot = palette.ramp_at(index as f32 / (SHADE_STEPS - 1) as f32);
+        let t = index as f32 / (SHADE_STEPS - 1) as f32;
+        *slot = palette.ramp_at(t * INK_TOP);
     }
     lut
 }
@@ -560,7 +571,11 @@ impl Viz {
         // los glifos) con el color del efecto y no con el del frame anterior.
         for y in 0..h {
             let t = y as f32 / (h.max(2) - 1) as f32;
-            let color = palette.ramp_at(0.10 + t * 0.06);
+            // De `bg_deep` a `bg`: el fondo del canvas tiene que ser tan oscuro
+            // como el de la app. Con 0.10-0.16 se caía en la tercera parada,
+            // que con una paleta viva es cuatro veces más clara, y a pantalla
+            // completa el efecto inundaba la pantalla de un campo oliva claro.
+            let color = palette.ramp_at(t * 0.08);
             self.output.row_bg[y as usize] = color;
             let cell = Cell {
                 ch: ' ',
@@ -808,5 +823,52 @@ mod tests {
             .filter(|c| c.ch != ' ' || c.alpha > 0.2)
             .count();
         assert!(drawn > 10, "drawn={drawn}");
+    }
+
+    /// Paleta viva: es la que produce el campo oliva claro de las capturas
+    /// (`palette_variant = "vibrant"`).
+    fn vivid_palette() -> Palette {
+        Palette::from_accents((196, 201, 66), (150, 190, 90))
+    }
+
+    /// La tinta de los efectos se queda en la parte saturada de la rampa: si
+    /// llega a `text`, una pantalla llena de picos se ve como un velo blanco.
+    #[test]
+    fn la_tinta_no_llega_al_blanco_del_texto() {
+        let pal = vivid_palette();
+        let lut = shade_lut(&pal);
+        let peak = lut[SHADE_STEPS - 1];
+        assert_eq!(peak, pal.ramp_at(INK_TOP));
+        let white = spote_core::util::luma(pal.text);
+        let peak_luma = spote_core::util::luma(peak);
+        assert!(
+            peak_luma < white - 0.06,
+            "la tinta sigue pegada al blanco: {peak:?} (luma {peak_luma:.2} vs texto {white:.2})"
+        );
+        // Saturada: el pico no puede ser un gris.
+        let max = peak.0.max(peak.1).max(peak.2);
+        let min = peak.0.min(peak.1).min(peak.2);
+        assert!(
+            max.saturating_sub(min) > 40,
+            "el pico de la tinta sale gris: {peak:?}"
+        );
+    }
+
+    /// El fondo del canvas tiene que ser tan oscuro como el de la app: con la
+    /// rampa anterior caía en una parada clara y a pantalla completa el efecto
+    /// inundaba la pantalla de un campo oliva.
+    #[test]
+    fn el_fondo_del_canvas_es_tan_oscuro_como_la_app() {
+        let pal = vivid_palette();
+        let mut viz = Viz::from_preset("braille");
+        viz.render(120, 40, &AudioFrame::default(), &pal, 1.0 / 60.0);
+        let app_luma = spote_core::util::luma(pal.bg);
+        for y in 0..40u16 {
+            let luma = spote_core::util::luma(viz.output.base_bg(y));
+            assert!(
+                luma <= app_luma + 0.02,
+                "la fila {y} del canvas sale más clara que la app: luma {luma:.3} vs {app_luma:.3}"
+            );
+        }
     }
 }

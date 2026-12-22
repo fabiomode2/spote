@@ -601,6 +601,45 @@ warnings` limpio y `cargo test --workspace --all-targets` en verde (526 tests,
   `--proto '=https' --tlsv1.2`; fuera `sqlite3` y `passwd` del Dockerfile.
 - `docs/arquitectura.md`: añadido `app/cover_search.rs`, que faltaba.
 
+## 8-bis. Segunda ronda: la tinta de los efectos y la rampa
+
+Segunda pasada sobre "en zen se ve blanquecino". Medido sobre las capturas del
+operador (píxeles reales, no impresiones):
+
+- Fondo del canvas: `(28..33, 28..34, 23..27)` en vez del negro de la app. El
+  degradado usaba `ramp_at(0.10..0.16)`, que cae en la **tercera** parada de la
+  rampa; con una paleta viva esa parada es cuatro veces más clara que `bg`, así
+  que a pantalla completa el efecto inundaba la pantalla de un campo oliva.
+- Tinta: `(196,201,66)` en los picos del braille… y `(211,222,202)` en cuanto
+  el efecto usaba las paradas altas (VU, `clean`, `flame`, `dots` pintan sus
+  picos en 0.92-0.98). Esas paradas son `text` mezclado con el acento: casi
+  blanco.
+
+**Causa de fondo**: `build_ramp` garantiza monotonía de luminancia mezclando el
+paso que empata con **blanco**, hasta 8 veces. Con acentos de luminancia
+parecida (una portada amarilla) empatan casi todos los pasos altos, así que
+media rampa se iba a blanco y perdía la saturación. Los efectos, que pintan con
+esa rampa, se veían como un velo.
+
+Arreglos:
+
+- `build_ramp` sube el **valor** (HSV) en vez de mezclar con blanco: mantiene
+  tono y saturación y sigue separando los pasos.
+- `INK_TOP = 0.72`: la tinta de los efectos se queda en la parte saturada de la
+  rampa (que acaba en `secondary`, paso 8 de 12) y no toca el tramo del texto.
+  Afecta a los 17 efectos de golpe, sin tocar sus llamadas.
+- El degradado del canvas pasa a `ramp_at(t * 0.08)`, de `bg_deep` a `bg`: igual
+  de oscuro que el resto de la app.
+
+Tests: `la_tinta_no_llega_al_blanco_del_texto` (comprueba que el pico está por
+debajo del texto y sigue saturado) y `el_fondo_del_canvas_es_tan_oscuro_como_la_app`.
+Los dos se ponían rojos con el código anterior.
+
+**Nota de operación**: el binario que el operador estaba ejecutando
+(`~/.local/bin/spote`, 10-dic) es del tag `v0.5.9`, anterior a todo esto. Las
+capturas lo delatan: dentro de las barras el fondo es `(11,11,16)`, el negro de
+reserva del compositor viejo, que el código nuevo no puede producir.
+
 ## 9. Lo que se deja sin tocar (a propósito)
 
 | asunto | por qué |

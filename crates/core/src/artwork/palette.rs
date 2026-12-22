@@ -349,12 +349,19 @@ fn build_ramp(pal: &Palette) -> [Rgb; 12] {
         ramp[i] = color;
     }
     // El dither necesita una rampa monótona en luminancia: si dos pasos
-    // consecutivos empatan (pasa con portadas muy oscuras), se aclara el
-    // superior hacia el texto hasta separarlos.
+    // consecutivos empatan (pasa con portadas muy oscuras), se sube el brillo
+    // del superior hasta separarlos.
+    //
+    // Se sube el *valor* (HSV), no mezclando con blanco: con acentos de
+    // luminancia parecida —una portada amarilla, por ejemplo— el bucle
+    // empataba una y otra vez y llegaba a empujar ocho pasos el 16 % hacia el
+    // blanco. Eso desaturaba media rampa y los efectos, que pintan con ella,
+    // se veían como un velo blanquecino.
     for i in 1..ramp.len() {
         let mut guard = 0;
         while luma(ramp[i]) <= luma(ramp[i - 1]) + 0.012 && guard < 8 {
-            ramp[i] = mix_oklab(ramp[i], (255, 255, 255), 0.16);
+            let value = ramp[i].0.max(ramp[i].1).max(ramp[i].2) as f32 / 255.0;
+            ramp[i] = with_value(ramp[i], (value + 0.04).min(1.0));
             guard += 1;
         }
     }
@@ -545,3 +552,4 @@ mod tests {
         assert_eq!(pal.alpha((255, 255, 255), 1.0), (255, 255, 255));
     }
 }
+
