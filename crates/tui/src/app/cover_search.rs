@@ -18,6 +18,9 @@ pub struct CoverSearchState {
     pub status: String,
     /// Hay una descarga en marcha; Enter no debe lanzar otra.
     pub applying: bool,
+    /// Última vista previa pedida al worker: `(clave, ancho, alto)`. Sin esto
+    /// el dibujo pedía la misma imagen en cada frame mientras se descargaba.
+    pub preview_request: Option<(String, u16, u16)>,
 }
 
 impl App {
@@ -52,6 +55,8 @@ impl App {
         state.status = "buscando portadas…".into();
         state.results.clear();
         state.selected = 0;
+        // Candidatas nuevas: la vista previa anterior ya no vale.
+        state.preview_request = None;
         state.query_id = self.cover_search_worker.search(query);
     }
 
@@ -85,11 +90,14 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => {
                 if state.selected > 0 {
                     state.selected -= 1;
+                    // Otra candidata: otra vista previa que pedir.
+                    state.preview_request = None;
                 }
             }
             KeyCode::Down | KeyCode::Char('j') => {
                 if !state.results.is_empty() {
                     state.selected = (state.selected + 1).min(state.results.len() - 1);
+                    state.preview_request = None;
                 }
             }
             KeyCode::Char(c)

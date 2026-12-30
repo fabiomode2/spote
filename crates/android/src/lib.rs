@@ -16,7 +16,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use spote_core::artwork::{decode_image, Palette};
-use spote_core::config;
 use spote_core::library::{Library, SourceStatus, TrackRow};
 use spote_core::spotify_api;
 use spote_core::util;
@@ -193,15 +192,20 @@ pub struct SpoteEngine {
 #[uniffi::export]
 impl SpoteEngine {
     /// Abre (o crea) la librería dentro de `home`, que en Android será
-    /// `context.filesDir`. El core usa `SPOTE_HOME` para config/data/cache.
+    /// `context.filesDir`.
+    ///
+    /// La ruta se pasa directamente en vez de publicarla por `SPOTE_HOME`:
+    /// `std::env::set_var` no es seguro en un proceso con varios hilos —la JVM
+    /// siempre lo está— y el core ya no necesita el entorno para nada de lo que
+    /// hace aquí. La base queda en el mismo sitio que antes con `SPOTE_HOME`:
+    /// `<home>/data/spote.db`.
     #[uniffi::constructor]
     pub fn new(home: String) -> Result<Arc<Self>, SpoteError> {
         let home = PathBuf::from(home);
-        std::fs::create_dir_all(&home).map_err(SpoteError::io)?;
-        std::env::set_var("SPOTE_HOME", &home);
+        let data = home.join("data");
+        std::fs::create_dir_all(&data).map_err(SpoteError::io)?;
 
-        let db = config::db_path();
-        let library = Library::open(&db).map_err(SpoteError::library)?;
+        let library = Library::open(&data.join("spote.db")).map_err(SpoteError::library)?;
 
         Ok(Arc::new(Self {
             home,

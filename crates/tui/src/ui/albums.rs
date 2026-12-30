@@ -359,13 +359,15 @@ fn draw_album_detail(
         }
         let duration = format_ms(row.track.duration_ms);
         let d_w = duration.chars().count() as u16;
-        let marker = if row.playable() { "·" } else { "↓" };
+        // Un `stat` por fila y frame menos: el conjunto de pistas con fichero
+        // local se refresca cuando cambia la biblioteca.
+        let ready = app.local_ready.contains(&row.track.key);
         put(
             buf,
             row_rect.x + 2,
             y,
-            marker,
-            color(if row.playable() { pal.dim } else { pal.warn }),
+            if ready { "·" } else { "↓" },
+            color(if ready { pal.dim } else { pal.warn }),
             None,
         );
         let mut title = row.track.title.clone();

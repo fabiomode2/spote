@@ -544,15 +544,42 @@ pub(super) fn draw_lyrics(app: &mut App, buf: &mut Buffer, rect: Rect, pal: &Pal
     // cada lado para el prefijo/sufijo del karaoke; así el alto de cada línea
     // es estable y el resto del bloque se coloca contando filas, no índices.
     let wrap_width = text_w.saturating_sub(4).max(8) as usize;
-    let wrapped: Vec<Vec<String>> = doc
-        .lines
-        .iter()
-        .map(|line| wrap_text(&line.text, wrap_width))
-        .collect();
-    let heights: Vec<u16> = wrapped
-        .iter()
-        .map(|rows| rows.len().max(1) as u16 * line_h)
-        .collect();
+    // Envolver la letra entera asigna dos vectores nuevos por frame. Se cachea
+    // por (documento, número de frases, ancho, tamaño): solo se recalcula
+    // cuando cambia alguno.
+    let stale = match app.lyrics_wrap.as_ref() {
+        Some(wrap) => {
+            wrap.key != app.lyrics_key
+                || wrap.len != doc.lines.len()
+                || wrap.width != wrap_width
+                || wrap.size != size
+        }
+        None => true,
+    };
+    if stale {
+        let rows: Vec<Vec<String>> = doc
+            .lines
+            .iter()
+            .map(|line| wrap_text(&line.text, wrap_width))
+            .collect();
+        let heights: Vec<u16> = rows
+            .iter()
+            .map(|line| line.len().max(1) as u16 * line_h)
+            .collect();
+        app.lyrics_wrap = Some(crate::app::LyricsWrap {
+            key: app.lyrics_key.clone(),
+            len: doc.lines.len(),
+            width: wrap_width,
+            size,
+            rows,
+            heights,
+        });
+    }
+    let Some(wrap) = app.lyrics_wrap.as_ref() else {
+        return;
+    };
+    let wrapped = &wrap.rows;
+    let heights = &wrap.heights;
     let active_index = active.unwrap_or_else(|| {
         (scroll.round().max(0.0) as usize).min(doc.lines.len().saturating_sub(1))
     });
@@ -567,7 +594,7 @@ pub(super) fn draw_lyrics(app: &mut App, buf: &mut Buffer, rect: Rect, pal: &Pal
         if distance > half + 2.0 {
             continue;
         }
-        let y = anchor + relative_lyric_top(index, scroll, &heights);
+        let y = anchor + relative_lyric_top(index, scroll, heights);
         let top = y.round() as i32;
         let height = heights.get(index).copied().unwrap_or(line_h).max(line_h);
         if top < rect.y as i32 || top >= bottom {

@@ -984,6 +984,38 @@ impl Library {
             .filter(|path| path.exists())
     }
 
+    /// Claves con fichero local utilizable, en una sola pasada.
+    ///
+    /// La TUI pintaba cada fila con `local_path` (consulta + `stat`) y eso se
+    /// pagaba por fila y por frame. Esta consulta hace el trabajo una vez y
+    /// quien llama la cachea hasta que la biblioteca cambie.
+    pub fn local_keys(&self) -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        // La ruta vive en `source` (con la misma preferencia que
+        // `SELECT_TRACK`: la fuente `ready` más reciente) y `hidden = 0`
+        // descarta las pistas ocultas, igual que `local_path`.
+        let Ok(mut stmt) = self.conn.prepare_cached(
+            "SELECT t.key, s.path FROM track t
+             JOIN source s ON s.track_id = t.id
+               AND s.id = (SELECT id FROM source x WHERE x.track_id = t.id
+                           ORDER BY (x.status = 'ready') DESC, x.id DESC LIMIT 1)
+             WHERE s.path IS NOT NULL AND t.hidden = 0",
+        ) else {
+            return out;
+        };
+        let Ok(rows) = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        }) else {
+            return out;
+        };
+        for (key, path) in rows.flatten() {
+            if Path::new(&path).exists() {
+                out.insert(key);
+            }
+        }
+        out
+    }
+
     /// Búsqueda full-text. Si la query es basura para FTS5, no explota.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<TrackRow>> {
         let tokens: Vec<String> = query
@@ -2025,6 +2057,45 @@ mod tests {
             art_url: None,
             source_hint: None,
         }
+    }
+
+    #[test]
+    fn local_keys_lists_only_tracks_whose_file_exists() {
+        // `local_path` sigue siendo la verdad por pista; `local_keys` es la
+        // versión de una sola pasada que usa la TUI para no hacer un `stat`
+        // por fila y por frame.
+        let dir = std::env::temp_dir().join(format!("spote-local-keys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let present = dir.join("presente.m4a");
+        std::fs::write(&present, b"x").unwrap();
+        let missing = dir.join("borrada.m4a");
+
+        let mut lib = Library::open_in_memory().unwrap();
+        for (key, path) in [("k-present", &present), ("k-missing", &missing)] {
+            let item = track(key, "T", "A");
+            let id = lib.upsert_track(&item).unwrap();
+            lib.set_source(
+                id,
+                "ytmusic",
+                Some("dQw4w9WgXcQ"),
+                Some(path),
+                SourceStatus::Ready,
+                Some(1),
+            )
+            .unwrap();
+        }
+        // Una pista sin fichero no entra en el conjunto.
+        lib.upsert_track(&track("k-none", "N", "A")).unwrap();
+
+        let keys = lib.local_keys();
+        assert!(keys.contains("k-present"));
+        assert!(!keys.contains("k-missing"), "el fichero no existe");
+        assert!(!keys.contains("k-none"), "no tiene ruta");
+        assert_eq!(keys.len(), 1);
+        assert!(lib.local_path("k-present").is_some());
+        assert!(lib.local_path("k-missing").is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

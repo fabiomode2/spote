@@ -153,28 +153,15 @@ pub(super) fn draw_library(app: &mut App, buf: &mut Buffer, layout: &Layout, pal
         inner.height.saturating_sub(3),
     );
     if let crate::app::LibFilter::Playlist(id) = app.lib_filter {
-        if let Ok(Some(list)) = app.lib.playlist(id) {
+        // La cabecera (lista + portada resuelta) se prepara al entrar o al
+        // refrescar: resolverla aquí era una consulta a SQLite por frame.
+        let cached = app
+            .playlist_header
+            .clone()
+            .filter(|(header_id, ..)| *header_id == id);
+        if let Some((_, list, cover)) = cached {
             let header = Rect::new(inner.x, inner.y + 2, inner.width, 3);
-            let cover = app.lib.playlist_cover(id);
-            if let Some(cover) = cover {
-                let track = if cover.starts_with("http") {
-                    spote_protocol::TrackRef {
-                        key: format!("playlist:{id}"),
-                        title: list.name.clone(),
-                        artist: String::new(),
-                        album: None,
-                        duration_ms: 0,
-                        art_url: Some(cover),
-                        source_hint: None,
-                    }
-                } else {
-                    app.lib
-                        .track_by_key(&cover)
-                        .ok()
-                        .flatten()
-                        .map(|row| row.track)
-                        .unwrap_or_else(|| spote_protocol::TrackRef::new("", "", ""))
-                };
+            if let Some(track) = cover {
                 draw_thumb(app, buf, Rect::new(header.x, header.y, 7, 3), &track, pal);
             }
             let text_x = header.x + 8;
@@ -311,7 +298,9 @@ pub(super) fn draw_library(app: &mut App, buf: &mut Buffer, layout: &Layout, pal
             .track
             .as_ref()
             .is_some_and(|track| track.key == row.track.key);
-        let ready = row.playable();
+        // `row.playable()` hacía un `stat` por fila y por frame. El conjunto de
+        // pistas con fichero local se refresca cuando cambia la biblioteca.
+        let ready = app.local_ready.contains(&row.track.key);
         let duration = format_ms(row.track.duration_ms);
 
         if playing {
@@ -653,7 +642,7 @@ pub(super) fn draw_cards(app: &mut App, buf: &mut Buffer, inner: Rect, pal: &Pal
         if row.favorite {
             meta.push_str("  ·  ♥");
         }
-        if !row.playable() {
+        if !app.local_ready.contains(&row.track.key) {
             meta.push_str("  ·  ↓ pendiente");
         }
         truncate_chars(&mut meta, text_w as usize);

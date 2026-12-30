@@ -917,7 +917,7 @@ fn draw_album(app: &mut App, buf: &mut Buffer, area: Rect, pal: &Palette) {
         let ready = page
             .tracks
             .iter()
-            .filter(|track| app.lib.local_path(&track.key).is_some())
+            .filter(|track| app.local_ready.contains(&track.key))
             .count();
         let mut parts: Vec<(String, Rgb)> = Vec::new();
         if let Some(year) = page.release_date.as_deref().and_then(year_of) {
@@ -1051,9 +1051,9 @@ fn draw_album_tracks(app: &mut App, buf: &mut Buffer, area: Rect, pal: &Palette,
             fill(buf, row, pal.surface_alt);
         }
 
-        // `local_path` ya filtra con `exists()`; repetirlo aquí costaba un stat
-        // extra por pista y por frame.
-        let ready = app.lib.local_path(&track.key).is_some();
+        // El conjunto de pistas con fichero local se refresca con la
+        // biblioteca: nada de consulta + `stat` por pista y por frame.
+        let ready = app.local_ready.contains(&track.key);
         let playing = app
             .now
             .track

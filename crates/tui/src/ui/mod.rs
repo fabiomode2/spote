@@ -53,6 +53,22 @@ pub fn draw(app: &mut App, buf: &mut Buffer, area: Rect) {
         let pal = *app.palette.current();
         draw_cover_search(app, buf, &layout, &pal);
     }
+    seal_if_needed(app, buf);
+}
+
+/// Sella el frame solo cuando hace falta.
+///
+/// `seal_frame` recorre todas las celdas de la pantalla (~10 000 con un
+/// terminal grande). Solo aporta en el primer frame y después de un
+/// `hard_clear` (arranque, resize): el resto de frames se pintan con
+/// `background()` y los paneles ya dan color a cada celda.
+fn seal_if_needed(app: &mut App, buf: &mut Buffer) {
+    if !app.needs_seal {
+        return;
+    }
+    app.needs_seal = false;
+    let pal = *app.palette.current();
+    seal_frame(buf, &pal);
 }
 
 fn draw_frame(app: &mut App, buf: &mut Buffer, area: Rect) {
@@ -218,7 +234,6 @@ fn draw_frame(app: &mut App, buf: &mut Buffer, area: Rect) {
         // progreso. Sin transporte gigante, hint ni barras que tapen el arte.
         chrome::draw_zen_bar(app, buf, &layout, &pal);
         draw_overlay(app, buf, &layout, &pal);
-        seal_frame(buf, &pal);
         return;
     }
     if layout.main.width < 20 {
@@ -244,7 +259,6 @@ fn draw_frame(app: &mut App, buf: &mut Buffer, area: Rect) {
     if app.fullscreen == crate::app::Fullscreen::Viz {
         chrome::draw_zen_bar(app, buf, &layout, &pal);
         draw_overlay(app, buf, &layout, &pal);
-        seal_frame(buf, &pal);
         return;
     }
 
@@ -318,7 +332,6 @@ fn draw_frame(app: &mut App, buf: &mut Buffer, area: Rect) {
     }
     draw_toasts(app, buf, &layout, &pal);
     draw_overlay(app, buf, &layout, &pal);
-    seal_frame(buf, &pal);
 }
 
 /// Cierra el frame: rellena cualquier celda que se haya quedado con el estilo

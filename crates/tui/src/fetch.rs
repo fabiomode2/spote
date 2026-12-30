@@ -550,6 +550,25 @@ enum CoverJob {
     },
 }
 
+/// Descarta las búsquedas viejas de la cola quedándose con la última.
+///
+/// Devuelve la búsqueda ganadora y, si apareció otro tipo de trabajo por el
+/// medio, ese trabajo para ejecutarlo a continuación. Antes el `while let
+/// Ok(CoverJob::Search { .. })` consumía un `Apply` y lo tiraba: pulsar intro
+/// justo cuando llegaba una búsqueda nueva dejaba la portada sin aplicar.
+fn coalesce_searches(
+    mut latest: (u64, String),
+    mut next: impl FnMut() -> Option<CoverJob>,
+) -> ((u64, String), Option<CoverJob>) {
+    loop {
+        match next() {
+            Some(CoverJob::Search { query_id, query }) => latest = (query_id, query),
+            Some(other) => return (latest, Some(other)),
+            None => return (latest, None),
+        }
+    }
+}
+
 /// Búsqueda de portada y aplicación de la elegida, en un hilo aparte: la
 /// descarga no puede bloquear el bucle de la UI.
 pub struct CoverSearchWorker {
@@ -571,22 +590,27 @@ impl CoverSearchWorker {
                     .timeout(std::time::Duration::from_secs(15))
                     .build()
                     .ok();
-                while let Ok(job) = job_rx.recv() {
+                // Trabajo que se sacó de la cola durante el coalescing y aún
+                // no se ha ejecutado. Antes se descartaba: el `try_recv` con
+                // patrón `CoverJob::Search` consumía un `Apply` que llegara por
+                // medio y la portada elegida no se aplicaba nunca.
+                let mut carry: Option<CoverJob> = None;
+                loop {
+                    let job = match carry.take() {
+                        Some(job) => job,
+                        None => match job_rx.recv() {
+                            Ok(job) => job,
+                            Err(_) => return,
+                        },
+                    };
                     let msg = match job {
                         CoverJob::Search { query_id, query } => {
                             // Si hay consultas más nuevas en cola, esta ya no
                             // interesa: solo se queda la última.
-                            let (query_id, query) = {
-                                let mut latest = (query_id, query);
-                                while let Ok(CoverJob::Search {
-                                    query_id,
-                                    query,
-                                }) = job_rx.try_recv()
-                                {
-                                    latest = (query_id, query);
-                                }
-                                latest
-                            };
+                            let ((query_id, query), kept) =
+                                coalesce_searches((query_id, query), || job_rx.try_recv().ok());
+                            // Lo que no era una búsqueda se ejecuta después.
+                            carry = kept;
                             CoverSearchMsg::Results {
                                 query_id,
                                 query: query.clone(),
@@ -1347,6 +1371,49 @@ impl SongMapWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coalescing_does_not_drop_an_apply_queued_behind_a_search() {
+        use std::collections::VecDeque;
+        let mut jobs: VecDeque<CoverJob> = VecDeque::from(vec![
+            CoverJob::Search {
+                query_id: 2,
+                query: "nueva".to_string(),
+            },
+            CoverJob::Apply {
+                key: "sha1:abc".to_string(),
+                url: "https://i.scdn.co/image/x".to_string(),
+                dir: PathBuf::from("/tmp/spote-covers"),
+            },
+        ]);
+        let (latest, kept) = coalesce_searches((1, "vieja".to_string()), || jobs.pop_front());
+        assert_eq!(latest, (2, "nueva".to_string()), "gana la búsqueda nueva");
+        match kept {
+            Some(CoverJob::Apply { key, .. }) => assert_eq!(key, "sha1:abc"),
+            Some(CoverJob::Search { .. }) => panic!("el Apply se perdió"),
+            None => panic!("el Apply se perdió"),
+        }
+        // Y el Apply sigue en la cola, no lo ha consumido nadie más.
+        assert!(jobs.is_empty());
+    }
+
+    #[test]
+    fn coalescing_only_searches_leaves_nothing_pending() {
+        use std::collections::VecDeque;
+        let mut jobs: VecDeque<CoverJob> = VecDeque::from(vec![
+            CoverJob::Search {
+                query_id: 2,
+                query: "b".to_string(),
+            },
+            CoverJob::Search {
+                query_id: 3,
+                query: "c".to_string(),
+            },
+        ]);
+        let (latest, kept) = coalesce_searches((1, "a".to_string()), || jobs.pop_front());
+        assert_eq!(latest, (3, "c".to_string()));
+        assert!(kept.is_none());
+    }
 
     #[test]
     fn lrc_roundtrip_keeps_times_and_drops_offsets() {

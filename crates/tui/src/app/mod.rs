@@ -1490,7 +1490,42 @@ pub struct App {
     /// Limpieza dura del terminal y de las imágenes Kitty (arranque, resize).
     /// Los cambios normales solo piden un frame, nunca un `clear`.
     pub hard_clear: bool,
+    /// `seal_frame` recorre todas las celdas: solo hace falta en el primer
+    /// frame y tras un `hard_clear` (resize, arranque). Un booleano para no
+    /// pagar 10 000 celdas por frame.
+    pub needs_seal: bool,
+    /// Claves con fichero local listo, en caché. Evita `local_path` (consulta +
+    /// `stat`) por fila y por frame en las listas; se refresca con la vista y
+    /// al terminar una descarga.
+    pub local_ready: std::collections::HashSet<String>,
+    /// Cabecera de la lista abierta: `(id, lista, portada resuelta)`. Se
+    /// resuelve al entrar o refrescar, no en cada frame.
+    pub playlist_header: Option<(
+        i64,
+        spote_core::library::Playlist,
+        Option<spote_protocol::TrackRef>,
+    )>,
+    /// Frases de la letra ya envueltas al ancho actual, con sus alturas.
+    /// `draw_lyrics` reasignaba ambas listas en cada frame.
+    pub lyrics_wrap: Option<LyricsWrap>,
+    /// Pista siguiente ya pasada a mpv con `loadfile append`: el cambio de
+    /// tema no tiene hueco porque mpv ya la tiene cargada.
+    pub enqueued_next: Option<String>,
+    /// Pista siguiente cuyo audio se está dejando en la caché de streams para
+    /// que el salto no espere a `yt-dlp`.
+    pub prefetched_next: Option<String>,
     pub spectrum_at: Instant,
+}
+
+/// Frases de la letra envueltas para un ancho y un tamaño concretos.
+#[derive(Debug, Clone, Default)]
+pub struct LyricsWrap {
+    pub key: String,
+    pub len: usize,
+    pub width: usize,
+    pub size: u8,
+    pub rows: Vec<Vec<String>>,
+    pub heights: Vec<u16>,
 }
 
 impl App {
@@ -1757,6 +1792,12 @@ impl App {
             cfg_dirty: false,
             cfg_dirty_since: Instant::now(),
             hard_clear: false,
+            needs_seal: true,
+            local_ready: std::collections::HashSet::new(),
+            playlist_header: None,
+            lyrics_wrap: None,
+            enqueued_next: None,
+            prefetched_next: None,
             spectrum_at: Instant::now(),
             cfg: cfg.clone(),
         };
@@ -1931,6 +1972,53 @@ impl App {
         if self.selected >= self.view.len() {
             self.selected = self.view.len().saturating_sub(1);
         }
+        self.refresh_local_ready();
+        self.refresh_playlist_header();
+    }
+
+    /// Refresca el conjunto de pistas con fichero local listo.
+    ///
+    /// Las listas y el detalle pintaban cada fila con `local_path` (consulta a
+    /// SQLite + `stat`) dentro del bucle de dibujo. Ahora el trabajo se hace
+    /// aquí, una vez, cuando la biblioteca cambia.
+    pub fn refresh_local_ready(&mut self) {
+        self.local_ready = self.lib.local_keys();
+    }
+
+    /// Refresca la cabecera de la lista abierta (portada resuelta incluida).
+    ///
+    /// `playlist_cover` + `track_by_key` son dos consultas por frame si se
+    /// hacen al dibujar; aquí se pagan al entrar o al refrescar.
+    pub fn refresh_playlist_header(&mut self) {
+        let LibFilter::Playlist(id) = self.lib_filter else {
+            self.playlist_header = None;
+            return;
+        };
+        let Ok(Some(list)) = self.lib.playlist(id) else {
+            self.playlist_header = None;
+            return;
+        };
+        let cover = self.lib.playlist_cover(id).map(|cover| {
+            if cover.starts_with("http") {
+                spote_protocol::TrackRef {
+                    key: format!("playlist:{id}"),
+                    title: list.name.clone(),
+                    artist: String::new(),
+                    album: None,
+                    duration_ms: 0,
+                    art_url: Some(cover),
+                    source_hint: None,
+                }
+            } else {
+                self.lib
+                    .track_by_key(&cover)
+                    .ok()
+                    .flatten()
+                    .map(|row| row.track)
+                    .unwrap_or_else(|| spote_protocol::TrackRef::new("", "", ""))
+            }
+        });
+        self.playlist_header = Some((id, list, cover));
     }
 
     /// Cicla los filtros de la biblioteca incluida la lista abierta: así se
@@ -2078,6 +2166,19 @@ impl App {
             self.pending_seek_key = None;
             self.trim_start_ms
         };
+        self.apply_track_state(track, path, start_ms, true);
+    }
+
+    /// Deja la UI apuntando a una pista ya sonando.
+    ///
+    /// `load` decide si hay que pedirle el fichero a mpv. Con `false` la pista
+    /// ya estaba cargada (venía encolada con `loadfile append`) y recargarla
+    /// abriría un hueco audible y un doble salto de estado.
+    fn apply_track_state(&mut self, track: TrackRef, path: PathBuf, start_ms: u64, load: bool) {
+        // Cualquier cambio de pista invalida lo que estuviera encolado o
+        // prefetcheado para la anterior.
+        self.enqueued_next = None;
+        self.prefetched_next = None;
         self.now.track = Some(track.clone());
         self.refresh_now_artists();
         self.now.path = Some(path.clone());
@@ -2085,18 +2186,22 @@ impl App {
         self.now.duration_ms = track.duration_ms;
         self.now.stream_duration_ms = 0;
         self.now.playing = true;
+        self.stream_autoplay = true;
         self.now.position_unknown = false;
         self.now.loading = false;
+        self.now.ended = false;
         self.now.message.clear();
         self.pending_stream = None;
         self.streaming = false;
         self.stream_cache_pending = None;
         if let Some(player) = &self.player {
-            self.now.player_entry = 0;
-            self.now.awaiting_load = true;
-            player.set_volume(self.now.volume);
-            player.set_loop(self.repeat_mode == RepeatMode::One);
-            player.load(path.clone(), start_ms as f64 / 1000.0);
+            if load {
+                self.now.player_entry = 0;
+                self.now.awaiting_load = true;
+                player.set_volume(self.now.volume);
+                player.set_loop(self.repeat_mode == RepeatMode::One);
+                player.load(path.clone(), start_ms as f64 / 1000.0);
+            }
         } else {
             self.set_status("mpv no disponible: modo visual");
         }
@@ -2672,6 +2777,7 @@ impl App {
         self.play_context = entries;
         self.context_index = index;
         self.context_label = label.into();
+        self.drop_prepared_next();
         self.shuffle_state = if self.shuffle_on {
             let mut state = ShuffleState::new(self.play_context.len(), index);
             state.enable(self.play_context.len(), index);
@@ -2827,6 +2933,11 @@ impl App {
             self.apply_advance(Advance::RepeatCurrent);
             return;
         }
+        // Gapless: si mpv ya tiene la siguiente cargada (`loadfile append`), se
+        // cambia el estado sin volver a pedirle el fichero.
+        if self.adopt_enqueued_next() {
+            return;
+        }
         if !self.queue.is_empty() {
             self.next_track();
             return;
@@ -2847,6 +2958,261 @@ impl App {
             playback::auto_advance(current, len, self.repeat_mode)
         };
         self.apply_advance(advance);
+    }
+
+    /// Pista que sonaría al terminar la actual, sin mover ningún cursor.
+    ///
+    /// Es solo una previsión para el enqueue/prefetch: no toca la baraja de
+    /// aleatorio ni el índice del contexto. El `path` sale tal cual de la cola
+    /// o de la vista, sin `exists()`: esto se llama en cada tick y quien vaya a
+    /// usar el fichero ya comprueba que existe una sola vez por pista.
+    fn peek_next(&self) -> Option<(TrackRef, Option<PathBuf>)> {
+        if self.follow_spotify || self.room.is_some() || self.repeat_mode == RepeatMode::One {
+            return None;
+        }
+        let from_entry = |entry: &QueueEntry| (entry.track.clone(), entry.path.clone());
+        if let Some(entry) = self.queue.first() {
+            return Some(from_entry(entry));
+        }
+        if !self.play_context.is_empty() {
+            let len = self.play_context.len();
+            let current = self.context_index.min(len.saturating_sub(1));
+            let index = if self.shuffle_on {
+                // `upcoming` es de solo lectura; si la baraja no cuadra con la
+                // longitud actual devuelve vacío y no se prevé nada.
+                self.shuffle_state
+                    .as_ref()?
+                    .upcoming(len, self.repeat_mode == RepeatMode::All, 1)
+                    .first()
+                    .copied()?
+            } else {
+                match playback::auto_advance(current, len, self.repeat_mode) {
+                    Advance::To(index) => index,
+                    _ => return None,
+                }
+            };
+            return self.play_context.get(index).map(from_entry);
+        }
+        // Sin contexto manda la lista que se está viendo, igual que
+        // `next_track`.
+        let current = self
+            .now
+            .track
+            .as_ref()
+            .and_then(|track| self.view.iter().position(|row| row.track.key == track.key))
+            .unwrap_or(self.selected);
+        let next = current + 1;
+        let index = if next < self.view.len() {
+            next
+        } else if self.repeat_mode == RepeatMode::All && !self.view.is_empty() {
+            0
+        } else {
+            return None;
+        };
+        self.view
+            .get(index)
+            .map(|row| (row.track.clone(), row.path.clone()))
+    }
+
+    /// Fichero local de una pista, desde la fila de la cola/contexto o desde la
+    /// biblioteca. Se llama al cambiar de pista, no por frame.
+    fn local_file_for(&self, key: &str, path: Option<&PathBuf>) -> Option<PathBuf> {
+        path.filter(|path| path.exists())
+            .cloned()
+            .or_else(|| self.lib.local_path(key))
+    }
+
+    /// Tira lo que hubiera preparado para el salto: un seek, otro modo de
+    /// bucle o otro contexto invalidan la previsión.
+    ///
+    /// La entrada encolada se quita también de mpv (`playlist-clear` deja
+    /// sonando la pista actual): si se quedara, mpv la reproduciría cuando la
+    /// UI ya no la está esperando.
+    fn drop_prepared_next(&mut self) {
+        self.prefetched_next = None;
+        if self.enqueued_next.take().is_some() {
+            if let Some(player) = &self.player {
+                player.drop_queue();
+            }
+        }
+    }
+
+    /// Adelanta el estado a la pista que mpv ya tiene encolada.
+    ///
+    /// Devuelve `false` sin tocar nada si no había nada encolado o si el
+    /// avance natural llevaría a otra pista; en ese caso quien llama sigue por
+    /// el camino normal.
+    fn adopt_enqueued_next(&mut self) -> bool {
+        let Some(queued) = self.enqueued_next.clone() else {
+            return false;
+        };
+        if let Some(entry) = self.queue.first().cloned() {
+            if entry.track.key != queued {
+                return false;
+            }
+            let Some(path) = self.local_file_for(&entry.track.key, entry.path.as_ref()) else {
+                return false;
+            };
+            self.queue.remove(0);
+            self.queue_selected = self.queue_selected.min(self.queue.len().saturating_sub(1));
+            self.play_adopted(entry.track, path);
+            return true;
+        }
+        if self.play_context.is_empty() {
+            return false;
+        }
+        let len = self.play_context.len();
+        let current = self.context_index.min(len.saturating_sub(1));
+        let advance = if self.shuffle_on {
+            self.ensure_shuffle(len, current);
+            if let Some(state) = self.shuffle_state.as_mut() {
+                state.next(len, self.repeat_mode)
+            } else {
+                Advance::Stop
+            }
+        } else {
+            playback::auto_advance(current, len, self.repeat_mode)
+        };
+        // El cursor ya se ha movido: si la pista no es la encolada, se aplica
+        // el avance normal en vez de dejarlo a medias y avanzar dos veces.
+        let Advance::To(index) = advance else {
+            self.enqueued_next = None;
+            self.apply_advance(advance);
+            return true;
+        };
+        let entry = self.play_context.get(index).cloned();
+        let same = entry
+            .as_ref()
+            .is_some_and(|entry| entry.track.key == queued);
+        let path = entry
+            .as_ref()
+            .and_then(|entry| self.local_file_for(&entry.track.key, entry.path.as_ref()));
+        match (same, entry, path) {
+            (true, Some(entry), Some(path)) => {
+                self.context_index = index;
+                self.play_adopted(entry.track, path);
+                true
+            }
+            _ => {
+                self.enqueued_next = None;
+                self.apply_advance(Advance::To(index));
+                true
+            }
+        }
+    }
+
+    /// Cambia a la pista encolada sin recargarla en mpv.
+    fn play_adopted(&mut self, track: TrackRef, path: PathBuf) {
+        // La historia se guarda igual que en un cambio normal: si no, «atrás»
+        // no podría volver a la pista que acaba de sonar.
+        if let Some(current) = self.now.track.clone() {
+            if current.key != track.key {
+                self.history.push((current, self.now.path.clone()));
+                if self.history.len() > 100 {
+                    self.history.remove(0);
+                }
+            }
+        }
+        let (trim_start, trim_end) = self.lib.trim(&track.key).unwrap_or((0, None));
+        let duration = track.duration_ms.max(1);
+        self.trim_start_ms = trim_start.min(duration.saturating_sub(500));
+        self.trim_end_ms = trim_end
+            .filter(|end| *end > self.trim_start_ms + 500)
+            .map(|end| end.min(duration));
+        self.pending_seek_ms = None;
+        self.pending_seek_key = None;
+        // La entrada encolada arranca en 0 (mpv guarda `start` entre cargas):
+        // si la pista lleva recorte, se salta al punto bueno sin recargar.
+        if self.trim_start_ms > 0 {
+            if let Some(player) = &self.player {
+                player.seek(self.trim_start_ms as f64 / 1000.0);
+            }
+        }
+        self.apply_track_state(track, path, self.trim_start_ms, false);
+    }
+
+    /// Prepara el salto a la pista siguiente antes de que termine la actual.
+    ///
+    /// Con fichero local se pasa a mpv con `loadfile append` cuando quedan
+    /// ~12 s: al terminar, mpv enlaza sin hueco. Con pista remota se deja su
+    /// audio en la caché de streams en cuanto la reproducción se estabiliza,
+    /// para que el cambio no espere a `yt-dlp`.
+    fn prefetch_next(&mut self) {
+        if self.follow_spotify
+            || self.room.is_some()
+            || self.repeat_mode == RepeatMode::One
+            || self.player.is_none()
+            || self.now.loading
+            || !self.now.playing
+        {
+            return;
+        }
+        let end = self.effective_duration_ms();
+        if end == 0 {
+            return;
+        }
+        let Some((next, next_path)) = self.peek_next() else {
+            return;
+        };
+        let remaining = end.saturating_sub(self.now.position_ms);
+        let stabilized = self.now.position_ms >= 10_000 || remaining <= 25_000;
+        match next_path {
+            Some(path) => {
+                // Encolar solo tiene sentido con mpv reproduciendo un fichero:
+                // el salto gapless adopta esa entrada.
+                if self.now.path.is_none() {
+                    return;
+                }
+                // Solo cuando el final está cerca: encolarla al empezar la
+                // pista se quedaría obsoleta con cualquier seek o cambio.
+                if remaining == 0 || remaining > 12_000 {
+                    return;
+                }
+                if self.enqueued_next.as_deref() == Some(next.key.as_str()) {
+                    return;
+                }
+                // A partir de aquí es una sola vez por pista, así que el `stat`
+                // no cuesta nada: si la fila apunta a un fichero que ya no está,
+                // se trata como remota y se prefetchea.
+                if !path.exists() {
+                    self.prefetch_stream_for(&next, stabilized);
+                    return;
+                }
+                if let Some(player) = &self.player {
+                    player.enqueue(path);
+                    self.enqueued_next = Some(next.key.clone());
+                }
+            }
+            None => self.prefetch_stream_for(&next, stabilized),
+        }
+    }
+
+    /// Deja el audio de una pista remota en la caché de streams, una sola vez
+    /// por pista.
+    fn prefetch_stream_for(&mut self, next: &TrackRef, stabilized: bool) {
+        if self.prefetched_next.as_deref() == Some(next.key.as_str()) {
+            return;
+        }
+        if !stabilized || !self.cfg.player.streaming || !self.tools.yt_dlp {
+            return;
+        }
+        let hint = next.source_hint.clone().or_else(|| {
+            self.lib.source_hint(&next.key).map(|(provider, id)| {
+                spote_protocol::SourceHint {
+                    provider,
+                    id,
+                    duration_ms: next.duration_ms,
+                }
+            })
+        });
+        self.prefetched_next = Some(next.key.clone());
+        self.stream_resolver.prefetch(
+            next.key.clone(),
+            &next.artist,
+            &next.title,
+            next.duration_ms,
+            hint,
+        );
     }
 
     pub fn cycle_repeat(&mut self) {
@@ -2876,6 +3242,8 @@ impl App {
         }
         self.repeat_mode = mode;
         self.loop_file = mode == RepeatMode::One;
+        // Otro modo de bucle cambia lo que toca a continuación.
+        self.drop_prepared_next();
         if self.follow_spotify {
             // El repeat es del reproductor externo: se reenvía, pero no se
             // guarda como preferencia local ni se aplica al mpv de spote.
@@ -2906,6 +3274,8 @@ impl App {
 
     pub fn toggle_shuffle(&mut self) {
         self.shuffle_on = !self.shuffle_on;
+        // La baraja cambia la pista siguiente: lo preparado ya no vale.
+        self.drop_prepared_next();
         if self.follow_spotify {
             // Igual que repeat: manda en el reproductor seguido, no en la
             // configuración local.
@@ -2997,6 +3367,9 @@ impl App {
             self.send_control(ControlAction::Next, None);
             return;
         }
+        // Un salto manual invalida lo preparado: mpv no debe quedarse con la
+        // entrada encolada y lanzarla por su cuenta.
+        self.drop_prepared_next();
         if let Some(entry) = self.queue.first().cloned() {
             self.queue.remove(0);
             self.queue_selected = self.queue_selected.min(self.queue.len().saturating_sub(1));
@@ -3084,6 +3457,7 @@ impl App {
             self.send_control(ControlAction::Prev, None);
             return;
         }
+        self.drop_prepared_next();
         // Solo se rebobina si de verdad hay un fichero cargado. Con una pista
         // esperando descarga, `position_ms` es 0 y no hay nada que seekear.
         if (self.now.path.is_some() || self.streaming) && self.now.position_ms > 3_000 {
@@ -3228,6 +3602,9 @@ impl App {
         }
         self.send_control(ControlAction::Seek, Some(target));
         self.now.position_ms = target;
+        // Un seek mueve el final: lo que hubiera preparado para el salto ya no
+        // sirve en el mismo sitio.
+        self.drop_prepared_next();
         if let Some(player) = &self.player {
             player.seek(target as f64 / 1000.0);
         }
@@ -3871,6 +4248,7 @@ impl App {
         self.audio = frame;
 
         self.poll_player();
+        self.prefetch_next();
         self.poll_stream();
         self.poll_stream_cache();
         self.poll_search();
@@ -4112,6 +4490,13 @@ impl App {
                     // Guardarlo aquí es lo que permite descartar EOF/errores de
                     // la pista anterior después de cargar la siguiente.
                     self.now.player_entry = entry;
+                    // mpv ha arrancado el fichero que dejamos encolado: la UI
+                    // se pasa a él sin recargar. Va también aquí porque un
+                    // `start-file` que llegue antes que su `end-file` dejaría
+                    // el `Eof` de la pista anterior marcado como obsoleto.
+                    if self.enqueued_next.is_some() {
+                        self.adopt_enqueued_next();
+                    }
                 }
                 PlayerEvent::FileLoaded => {
                     self.now.awaiting_load = false;
@@ -4368,6 +4753,9 @@ impl App {
                     {
                         entry.path = Some(path.clone());
                     }
+                    // La fila ya se puede pintar como lista sin esperar al
+                    // siguiente refresco de la biblioteca.
+                    self.local_ready.insert(key.clone());
                     self.finish_download(&key, false);
                     if self.pending_play.as_deref() == Some(key.as_str()) {
                         self.pending_play = None;
@@ -6141,6 +6529,63 @@ fn search_item_from_spotify(track: spote_core::spotify_api::SpotifyTrack) -> Sea
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(key: &str, title: &str) -> QueueEntry {
+        QueueEntry {
+            track: TrackRef::new(key, title, "Artista"),
+            path: None,
+        }
+    }
+
+    #[test]
+    fn peek_next_anticipates_the_queue_and_respects_repeat_one() {
+        let (mut app, _lock) = crate::test_support::app("peek-next");
+        let a = entry("k:a", "A");
+        let b = entry("k:b", "B");
+        app.play_context = vec![a.clone(), b.clone()];
+        app.context_index = 0;
+        app.repeat_mode = RepeatMode::All;
+        assert_eq!(
+            app.peek_next().map(|(track, _)| track.key),
+            Some("k:b".to_string()),
+            "sin cola explícita manda el contexto"
+        );
+        // La cola explícita gana al contexto.
+        app.queue = vec![entry("k:c", "C")];
+        assert_eq!(
+            app.peek_next().map(|(track, _)| track.key),
+            Some("k:c".to_string())
+        );
+        app.queue.clear();
+        // Con bucle de una pista no hay salto que preparar.
+        app.repeat_mode = RepeatMode::One;
+        assert!(app.peek_next().is_none());
+    }
+
+    #[test]
+    fn peek_next_stops_at_the_end_without_repeat_all() {
+        let (mut app, _lock) = crate::test_support::app("peek-end");
+        app.play_context = vec![entry("k:a", "A"), entry("k:b", "B")];
+        app.context_index = 1;
+        app.repeat_mode = RepeatMode::Off;
+        assert!(app.peek_next().is_none(), "fin de la cola sin bucle");
+        app.repeat_mode = RepeatMode::All;
+        assert_eq!(
+            app.peek_next().map(|(track, _)| track.key),
+            Some("k:a".to_string()),
+            "con bucle da la vuelta"
+        );
+    }
+
+    #[test]
+    fn drop_prepared_next_forgets_the_enqueued_track() {
+        let (mut app, _lock) = crate::test_support::app("drop-prepared");
+        app.enqueued_next = Some("k:b".to_string());
+        app.prefetched_next = Some("k:c".to_string());
+        app.drop_prepared_next();
+        assert!(app.enqueued_next.is_none());
+        assert!(app.prefetched_next.is_none());
+    }
 
     #[test]
     fn tab_index_matches_all_order() {

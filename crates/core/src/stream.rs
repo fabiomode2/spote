@@ -65,6 +65,9 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const READER_DEADLINE: Duration = Duration::from_secs(3);
 /// Prefetch aparcados como máximo; los más viejos se descartan.
 const MAX_DEFERRED: usize = 2;
+/// Tope de la caché de ficheros de stream en disco. Se poda por mtime: los
+/// ficheros más antiguos se van primero y nunca se toca el recién descargado.
+const MAX_CACHE_BYTES: u64 = 512 * 1024 * 1024;
 /// Resultados que se piden a cada variante de búsqueda.
 const SEARCH_RESULTS: usize = 8;
 /// Diferencia de duración que se considera un match estricto.
@@ -367,6 +370,29 @@ impl StreamResolver {
             strategy: Strategy::DownloadOnly,
             generation: None,
         });
+    }
+
+    /// Deja el audio de una pista en la caché sin tocar lo que está sonando.
+    ///
+    /// Es un prefetch de la pista siguiente: no incrementa la generación (no
+    /// cancela el trabajo en vuelo), no adelanta a una reproducción que esté
+    /// en la cola y su `Downloaded` llega con una clave que no es la pendiente,
+    /// así que la UI lo descarta. Lo que sí queda es el fichero: cuando la
+    /// pista toque de verdad, `resolve` acierta la caché y suena al momento.
+    pub fn prefetch(
+        &self,
+        key: impl Into<String>,
+        artist: &str,
+        title: &str,
+        duration_ms: u64,
+        hint: Option<SourceHint>,
+    ) {
+        let key = key.into();
+        // Ya hay una URL viva o un fichero en caché: no hay nada que pedir.
+        if url_cache_lookup(&self.urls, &key).is_some() {
+            return;
+        }
+        self.resolve_download(key, artist, title, duration_ms, hint);
     }
 
     fn enqueue(&self, job: Job) {
@@ -1736,7 +1762,13 @@ fn download_audio(
         let args = download_args(&base, &watch, client);
         match run_ytdlp(&args, DOWNLOAD_TIMEOUT, cancel) {
             Ok(_) => match find_downloaded(&base) {
-                Some(path) => return Ok(path),
+                Some(path) => {
+                    // La caché no puede crecer sin freno: cada descarga deja
+                    // un audio más. La poda es barata (un `read_dir`) y va
+                    // después de tener el fichero, así mtime lo protege.
+                    prune_cache_dir(cache_dir, MAX_CACHE_BYTES);
+                    return Ok(path);
+                }
                 None => {
                     last_error = Some(failure(
                         FailureKind::Unavailable,
@@ -1825,6 +1857,52 @@ fn default_cache_dir() -> PathBuf {
     dirs::cache_dir()
         .map(|dir| dir.join("spote").join("stream"))
         .unwrap_or_else(|| std::env::temp_dir().join("spote-stream"))
+}
+
+/// Poda la caché de streams por tamaño total: borra los ficheros de audio más
+/// antiguos (mtime) hasta bajar de `max_bytes`.
+///
+/// Se ordena por mtime y, a igualdad, por ruta, para que la poda sea
+/// determinista. Cualquier error de lectura o borrado se ignora: la caché es
+/// prescindible y una poda fallida nunca puede romper una reproducción.
+fn prune_cache_dir(dir: &Path, max_bytes: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, u64, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let metadata = entry.metadata().ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy().to_string();
+            // Solo audios ya completos: los `.part` de una descarga en curso
+            // no se tocan.
+            if !DOWNLOAD_EXTENSIONS
+                .iter()
+                .any(|ext| name.ends_with(&format!(".{ext}")))
+            {
+                return None;
+            }
+            let modified = metadata.modified().unwrap_or(UNIX_EPOCH);
+            Some((modified, metadata.len(), entry.path()))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
+    for (_, len, path) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
 }
 
 /// Binario configurable por entorno. `SPOTE_YTDLP` gana sobre
@@ -3173,5 +3251,41 @@ mod tests {
             }
             _ => panic!("debe ser Downloaded"),
         }
+    }
+
+    /// Un directorio de caché de pruebas, único por test.
+    fn temp_cache_dir(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.subsec_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!("spote-cache-{name}-{nanos}"));
+        std::fs::create_dir_all(&dir).expect("directorio de caché de pruebas");
+        dir
+    }
+
+    #[test]
+    fn prune_cache_dir_evicts_the_oldest_files_until_under_the_cap() {
+        let dir = temp_cache_dir("prune");
+        for name in ["a.m4a", "b.m4a", "c.m4a"] {
+            std::fs::write(dir.join(name), vec![0u8; 100]).expect("fichero de pruebas");
+        }
+        // Restos de una descarga a medias: no son audio, no se podan.
+        std::fs::write(dir.join("d.m4a.part"), vec![0u8; 100]).expect("part de pruebas");
+
+        // 300 bytes de audio contra un tope de 200: sobra uno, el más viejo.
+        prune_cache_dir(&dir, 200);
+
+        assert!(!dir.join("a.m4a").exists(), "el más antiguo se va primero");
+        assert!(dir.join("b.m4a").exists());
+        assert!(dir.join("c.m4a").exists());
+        assert!(dir.join("d.m4a.part").exists(), "los .part no se tocan");
+
+        // Por debajo del tope no se borra nada.
+        prune_cache_dir(&dir, MAX_CACHE_BYTES);
+        assert!(dir.join("b.m4a").exists());
+        assert!(dir.join("c.m4a").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -18,6 +18,8 @@ use tokio_tungstenite::tungstenite::{
 };
 
 const CLIENT_KEY_HEADER: &str = "x-spote-key";
+/// Comandos de la UI que se guardan mientras el WebSocket está caído.
+const MAX_RESUME: usize = 32;
 
 #[derive(Debug)]
 enum ConnectError {
@@ -157,6 +159,11 @@ async fn worker(
     }
 
     // 3. WebSocket con reconexión. Si la sesión caduca, se renueva sola.
+    //
+    // Lo que la UI manda mientras no hay conexión se guarda aquí (acotado) y se
+    // envía al reconectar: antes el drenaje del backoff tiraba los comandos y
+    // un mensaje escrito en ese momento desaparecía sin avisar.
+    let mut resume: std::collections::VecDeque<SocialCmd> = std::collections::VecDeque::new();
     loop {
         match connect_ws(&base, &cfg.client_key, &token).await {
             Ok(stream) => {
@@ -169,6 +176,7 @@ async fn worker(
                     &token,
                     &mut commands,
                     &events,
+                    &mut resume,
                 )
                 .await
                 {
@@ -196,25 +204,27 @@ async fn worker(
                 let _ = events.send(SocialEvent::Error(format!("ws: {err}")));
             }
         }
-        // Backoff y reintento, drenando comandos para no bloquear la UI.
+        // Backoff y reintento: la UI nunca se bloquea y sus comandos se
+        // guardan para enviarlos en cuanto vuelva el socket.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
         loop {
             match tokio::time::timeout_at(deadline, commands.recv()).await {
                 Ok(Some(SocialCmd::Refresh)) => {
                     refresh_all(&client, &base, &cfg.client_key, &token, &events).await;
                 }
-                Ok(Some(_)) | Ok(None) => {}
+                Ok(Some(command)) => {
+                    if resume.len() >= MAX_RESUME {
+                        // Más vale perder el más viejo que crecer sin freno.
+                        resume.pop_front();
+                        let _ = events.send(SocialEvent::Error(
+                            "demasiados comandos sin conexión · se descartan los más antiguos"
+                                .into(),
+                        ));
+                    }
+                    resume.push_back(command);
+                }
+                Ok(None) => return,
                 Err(_) => break,
-            }
-        }
-        if let Ok(response) = client
-            .get(format!("{base}/api/v1/time"))
-            .header(CLIENT_KEY_HEADER, &cfg.client_key)
-            .send()
-            .await
-        {
-            if let Ok(time) = response.json::<TimeResponse>().await {
-                let _ = time;
             }
         }
     }
@@ -360,6 +370,7 @@ async fn run_ws<S>(
     token: &str,
     commands: &mut UnboundedReceiver<SocialCmd>,
     events: &std::sync::mpsc::Sender<SocialEvent>,
+    resume: &mut std::collections::VecDeque<SocialCmd>,
 ) -> bool
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
@@ -372,9 +383,29 @@ where
     if send_msg(&mut write, &hello).await.is_err() {
         return false;
     }
+    let mut last_now: Option<Option<TrackRef>> = None;
+    // Lo que el usuario pidió mientras no había conexión se envía ahora, en
+    // orden. Antes se tiraba en el backoff y el mensaje se perdía en silencio.
+    while let Some(command) = resume.pop_front() {
+        let Some(message) = dispatch_command(
+            command,
+            client,
+            base,
+            client_key,
+            token,
+            events,
+            &mut last_now,
+        )
+        .await
+        else {
+            continue;
+        };
+        if send_msg(&mut write, &message).await.is_err() {
+            return false;
+        }
+    }
     let mut ticker = tokio::time::interval(std::time::Duration::from_secs(10));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_now: Option<Option<TrackRef>> = None;
 
     loop {
         tokio::select! {
@@ -383,107 +414,23 @@ where
             }
             command = commands.recv() => {
                 let Some(command) = command else { return true };
-                let message = match command {
-                    SocialCmd::Refresh => {
-                        refresh_all(client, base, client_key, token, events).await;
-                        continue;
-                    }
-                    SocialCmd::Join(room) => {
-                        if let Some(full) = fetch_room(client, base, client_key, token, &room).await {
-                            let _ = events.send(SocialEvent::Room(full));
-                        }
-                        if let Ok(messages) =
-                            fetch_chat(client, base, client_key, token, &room).await
-                        {
-                            let _ = events.send(SocialEvent::ChatLog {
-                                room: room.clone(),
-                                messages,
-                            });
-                        }
-                        ClientMsg::Join { room }
-                    }
-                    SocialCmd::Leave => ClientMsg::Leave { room: String::new() },
-                    SocialCmd::CreateRoom { name, is_public } => {
-                        match create_room(client, base, client_key, token, &name, is_public).await {
-                            Ok(room) => {
-                                let _ = events.send(SocialEvent::Room(room.clone()));
-                                let _ = events.send(SocialEvent::Notice(format!(
-                                    "sala «{}» creada",
-                                    room.name
-                                )));
-                                ClientMsg::Join { room: room.id }
-                            }
-                            Err(err) => {
-                                let _ = events.send(SocialEvent::Error(format!(
-                                    "no pude crear la sala: {err}"
-                                )));
-                                continue;
-                            }
+                match dispatch_command(
+                    command,
+                    client,
+                    base,
+                    client_key,
+                    token,
+                    events,
+                    &mut last_now,
+                )
+                .await
+                {
+                    Some(message) => {
+                        if send_msg(&mut write, &message).await.is_err() {
+                            return false;
                         }
                     }
-                    SocialCmd::AddFriend(user) => {
-                        match add_friend(client, base, client_key, token, &user).await {
-                            Ok(target) => {
-                                refresh_friends(client, base, client_key, token, events).await;
-                                refresh_presence(client, base, client_key, token, events).await;
-                                let _ = events.send(SocialEvent::Notice(format!(
-                                    "{} añadido a amigos",
-                                    target.name
-                                )));
-                            }
-                            Err(err) => {
-                                let _ = events.send(SocialEvent::Error(format!(
-                                    "no pude añadir el amigo: {err}"
-                                )));
-                            }
-                        }
-                        continue;
-                    }
-                    SocialCmd::Invite { room, user } => {
-                        match invite_member(client, base, client_key, token, &room, &user).await {
-                            Ok(full) => {
-                                let _ = events.send(SocialEvent::Room(full));
-                                let _ = events.send(SocialEvent::Notice(
-                                    "invitación enviada".into(),
-                                ));
-                            }
-                            Err(err) => {
-                                let _ = events.send(SocialEvent::Error(format!(
-                                    "no pude invitar: {err}"
-                                )));
-                            }
-                        }
-                        continue;
-                    }
-                    SocialCmd::Kick { room, user } => {
-                        match kick_member(client, base, client_key, token, &room, &user).await {
-                            Ok(full) => {
-                                let _ = events.send(SocialEvent::Room(full));
-                                let _ = events.send(SocialEvent::Notice(
-                                    "miembro expulsado".into(),
-                                ));
-                            }
-                            Err(err) => {
-                                let _ = events.send(SocialEvent::Error(format!(
-                                    "no pude expulsar: {err}"
-                                )));
-                            }
-                        }
-                        continue;
-                    }
-                    SocialCmd::Chat(text) => ClientMsg::Chat { text },
-                    SocialCmd::Control(action, position_ms) => {
-                        ClientMsg::Control { action, position_ms }
-                    }
-                    SocialCmd::QueueAdd(track) => ClientMsg::QueueAdd { track },
-                    SocialCmd::QueueRemove(item) => ClientMsg::QueueRemove { item },
-                    SocialCmd::NowPlaying(track, playing) => {
-                        last_now = Some(track.clone());
-                        ClientMsg::Presence { now_playing: track, playing }
-                    }
-                };
-                if send_msg(&mut write, &message).await.is_err() {
-                    return false;
+                    None => continue,
                 }
             }
             incoming = read.next() => {
@@ -554,6 +501,116 @@ where
             }
         }
     }
+}
+
+/// Traduce un comando de la UI al mensaje que va por el WebSocket, haciendo
+/// antes las llamadas REST que necesite.
+///
+/// `None` significa que no hay nada que enviar (el trabajo ya se hizo por HTTP
+/// o falló). Se usa igual desde el bucle del socket y desde el vaciado de
+/// comandos guardados al reconectar.
+async fn dispatch_command(
+    command: SocialCmd,
+    client: &reqwest::Client,
+    base: &str,
+    client_key: &str,
+    token: &str,
+    events: &std::sync::mpsc::Sender<SocialEvent>,
+    last_now: &mut Option<Option<TrackRef>>,
+) -> Option<ClientMsg> {
+    let message = match command {
+        SocialCmd::Refresh => {
+            refresh_all(client, base, client_key, token, events).await;
+            return None;
+        }
+        SocialCmd::Join(room) => {
+            if let Some(full) = fetch_room(client, base, client_key, token, &room).await {
+                let _ = events.send(SocialEvent::Room(full));
+            }
+            if let Ok(messages) = fetch_chat(client, base, client_key, token, &room).await {
+                let _ = events.send(SocialEvent::ChatLog {
+                    room: room.clone(),
+                    messages,
+                });
+            }
+            ClientMsg::Join { room }
+        }
+        SocialCmd::Leave => ClientMsg::Leave {
+            room: String::new(),
+        },
+        SocialCmd::CreateRoom { name, is_public } => {
+            match create_room(client, base, client_key, token, &name, is_public).await {
+                Ok(room) => {
+                    let _ = events.send(SocialEvent::Room(room.clone()));
+                    let _ =
+                        events.send(SocialEvent::Notice(format!("sala «{}» creada", room.name)));
+                    ClientMsg::Join { room: room.id }
+                }
+                Err(err) => {
+                    let _ =
+                        events.send(SocialEvent::Error(format!("no pude crear la sala: {err}")));
+                    return None;
+                }
+            }
+        }
+        SocialCmd::AddFriend(user) => {
+            match add_friend(client, base, client_key, token, &user).await {
+                Ok(target) => {
+                    refresh_friends(client, base, client_key, token, events).await;
+                    refresh_presence(client, base, client_key, token, events).await;
+                    let _ = events.send(SocialEvent::Notice(format!(
+                        "{} añadido a amigos",
+                        target.name
+                    )));
+                }
+                Err(err) => {
+                    let _ = events.send(SocialEvent::Error(format!(
+                        "no pude añadir el amigo: {err}"
+                    )));
+                }
+            }
+            return None;
+        }
+        SocialCmd::Invite { room, user } => {
+            match invite_member(client, base, client_key, token, &room, &user).await {
+                Ok(full) => {
+                    let _ = events.send(SocialEvent::Room(full));
+                    let _ = events.send(SocialEvent::Notice("invitación enviada".into()));
+                }
+                Err(err) => {
+                    let _ = events.send(SocialEvent::Error(format!("no pude invitar: {err}")));
+                }
+            }
+            return None;
+        }
+        SocialCmd::Kick { room, user } => {
+            match kick_member(client, base, client_key, token, &room, &user).await {
+                Ok(full) => {
+                    let _ = events.send(SocialEvent::Room(full));
+                    let _ = events.send(SocialEvent::Notice("miembro expulsado".into()));
+                }
+                Err(err) => {
+                    let _ = events.send(SocialEvent::Error(format!("no pude expulsar: {err}")));
+                }
+            }
+            return None;
+        }
+        SocialCmd::Chat(text) => ClientMsg::Chat { text },
+        SocialCmd::Control(action, position_ms) => ClientMsg::Control {
+            action,
+            position_ms,
+        },
+        SocialCmd::QueueAdd(track) => ClientMsg::QueueAdd { track },
+        SocialCmd::QueueRemove(item) => ClientMsg::QueueRemove { item },
+        SocialCmd::NowPlaying(track, playing) => {
+            *last_now = Some(track.clone());
+            ClientMsg::Presence {
+                now_playing: track,
+                playing,
+            }
+        }
+    };
+    Some(message)
 }
 
 async fn send_msg<S>(write: &mut S, message: &ClientMsg) -> Result<(), ()>

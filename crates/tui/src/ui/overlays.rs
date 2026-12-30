@@ -725,16 +725,26 @@ pub(super) fn draw_cover_search(app: &mut App, buf: &mut Buffer, layout: &Layout
             );
             let key = crate::fetch::cover_preview_key(&candidate.url);
             if app.thumb_for(&key, preview.width, preview.height).is_none() {
-                app.art_worker.request(crate::fetch::ArtRequest {
-                    key: key.clone(),
-                    url: Some(candidate.url.clone()),
-                    local: None,
-                    prefer_url: true,
-                    w: preview.width,
-                    h: preview.height,
-                    mode: spote_core::artwork::ArtMode::Plain,
-                    kind: crate::fetch::ArtKind::Thumb,
-                });
+                // Una sola petición por (url, ancho, alto) y carga en vuelo:
+                // antes se pedía la misma imagen 60 veces por segundo mientras
+                // la anterior seguía descargándose.
+                let wanted = (key.clone(), preview.width, preview.height);
+                let already = state.preview_request.as_ref() == Some(&wanted);
+                if !already {
+                    if let Some(open) = app.cover_search.as_mut() {
+                        open.preview_request = Some(wanted);
+                    }
+                    app.art_worker.request(crate::fetch::ArtRequest {
+                        key: key.clone(),
+                        url: Some(candidate.url.clone()),
+                        local: None,
+                        prefer_url: true,
+                        w: preview.width,
+                        h: preview.height,
+                        mode: spote_core::artwork::ArtMode::Plain,
+                        kind: crate::fetch::ArtKind::Thumb,
+                    });
+                }
             }
             if let Some(art) = app.thumb_any(&key).cloned() {
                 blit_art(buf, preview, &art, true, pal);
@@ -1595,9 +1605,9 @@ pub(super) fn draw_album_page(app: &mut App, buf: &mut Buffer, layout: &Layout, 
         }
         let duration = format_ms(track.duration_ms);
         let d_w = duration.chars().count() as u16;
-        // `local_path` ya filtra con `exists()`; repetirlo aquí costaba un stat
-        // extra por pista y por frame.
-        let ready = app.lib.local_path(&track.key).is_some();
+        // El conjunto de pistas con fichero local se refresca con la
+        // biblioteca: nada de consulta + `stat` por pista y por frame.
+        let ready = app.local_ready.contains(&track.key);
         put(
             buf,
             row.x + 2,

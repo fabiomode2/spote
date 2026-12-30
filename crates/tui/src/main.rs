@@ -1066,7 +1066,14 @@ fn event_loop(
             loop {
                 match event::read()? {
                     Event::Key(key) => {
-                        if key.kind == crossterm::event::KeyEventKind::Press {
+                        // `Repeat` es la repetición por mantener pulsada una
+                        // tecla (Kitty y terminales modernos la mandan como
+                        // evento propio): ignorarla rompía el autorepeat.
+                        if matches!(
+                            key.kind,
+                            crossterm::event::KeyEventKind::Press
+                                | crossterm::event::KeyEventKind::Repeat
+                        ) {
                             app.on_key(key);
                         }
                     }
@@ -1075,6 +1082,9 @@ fn event_loop(
                         // No se borra el arte: se mantiene la imagen anterior
                         // escalada hasta que el worker entregue el tamaño nuevo.
                         app.hard_clear = true;
+                        // Tras limpiar el terminal hay que volver a sellar el
+                        // frame una vez; el resto de frames no lo necesitan.
+                        app.needs_seal = true;
                     }
                     _ => {}
                 }

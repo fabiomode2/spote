@@ -30,7 +30,15 @@ const DEFAULT_ACCENT: Color32 = Color32::from_rgb(92, 196, 170);
 const ART_SIZE: f32 = 92.0;
 const CORNER: u8 = 2;
 
-const FRAME_MS: u64 = 33;
+/// Cadencias de repintado: la UI solo quema CPU/GPU cuando algo se mueve.
+const REPAINT_FAST: Duration = Duration::from_millis(16); // 60 fps: reproduciendo o drag
+const REPAINT_MEDIUM: Duration = Duration::from_millis(33); // 30 fps: barras decayendo
+const REPAINT_SLOW: Duration = Duration::from_millis(100); // 10 fps: desconectado (pulso)
+const REPAINT_IDLE: Duration = Duration::from_millis(200); // 5 fps: todo asentado
+
+/// Umbral por debajo del cual las barras se consideran asentadas. La onda
+/// sintética en pausa llega como máximo a ~0.065, así que 0.08 la deja fuera.
+const BARS_SETTLED_THRESHOLD: f32 = 0.08;
 
 pub struct MiniApp {
     link: MiniLink,
@@ -1017,6 +1025,41 @@ impl MiniApp {
         let low: f32 = self.smooth.iter().take(6).copied().sum::<f32>() / 6.0;
         (low * 1.4).clamp(0.0, 1.0)
     }
+
+    /// Cadencia de repintado según el estado: rápida cuando algo se mueve,
+    /// lenta cuando la ventana está quieta. egui igual repinta antes si hay
+    /// interacción (hover, clic, teclado); esto solo pone el techo de fondo.
+    fn repaint_delay(&self, now: f64) -> Duration {
+        // Drag de seek en curso: máxima fluidez para seguir el puntero.
+        if self.seek_preview.is_some() {
+            return REPAINT_FAST;
+        }
+
+        // Sin conexión no llega nada nuevo; solo pulsa el dot del header.
+        if !self.connected {
+            return REPAINT_SLOW;
+        }
+
+        // Reproduciendo: el visual y el progreso extrapolado se mueven solos.
+        if self.snapshot.playing {
+            return REPAINT_FAST;
+        }
+
+        // UI optimista pendiente (play/pausa o volumen): el snapshot que
+        // confirma llega pronto; 30 fps hasta entonces.
+        if now < self.play_hold_until || now < self.volume_hold_until {
+            return REPAINT_MEDIUM;
+        }
+
+        // Barras todavía decayendo desde la última reproducción.
+        let bars_active = self.smooth.iter().any(|&v| v > BARS_SETTLED_THRESHOLD)
+            || self.peaks.iter().any(|&v| v > BARS_SETTLED_THRESHOLD);
+        if bars_active {
+            return REPAINT_MEDIUM;
+        }
+
+        REPAINT_IDLE
+    }
 }
 
 impl eframe::App for MiniApp {
@@ -1043,7 +1086,7 @@ impl eframe::App for MiniApp {
             .frame(egui::Frame::NONE)
             .show(ctx, |ui| self.paint(ui, now));
 
-        ctx.request_repaint_after(std::time::Duration::from_millis(FRAME_MS));
+        ctx.request_repaint_after(self.repaint_delay(now));
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {

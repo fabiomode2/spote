@@ -57,6 +57,8 @@ enum Cmd {
     Speed(f64),
     LoopFile(bool),
     AudioFilters(Option<String>),
+    /// Vacía la lista de mpv sin parar el fichero que suena.
+    DropQueue,
     Stop,
     Quit,
 }
@@ -173,6 +175,15 @@ impl Player {
             start: 0.0,
             append: true,
         });
+    }
+
+    /// Vacía lo que haya encolado en mpv (la pista en curso sigue sonando).
+    ///
+    /// Se usa cuando el salto gapless deja de valer —un seek, otro modo de
+    /// bucle, otro contexto—: si la entrada se quedara en la lista, mpv la
+    /// reproduciría igualmente y la UI ya no la estaría esperando.
+    pub fn drop_queue(&self) {
+        let _ = self.cmd.send(Cmd::DropQueue);
     }
 
     pub fn pause(&self, paused: bool) {
@@ -357,6 +368,7 @@ async fn run(
                         json!({"command": ["set_property", "loop-file", value]})
                     }
                     Cmd::AudioFilters(chain) => af_command(chain.as_deref()),
+                    Cmd::DropQueue => json!({"command": ["playlist-clear"]}),
                     Cmd::Stop => json!({"command": ["stop"]}),
                 };
                 if write_half
