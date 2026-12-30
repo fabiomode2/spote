@@ -1,5 +1,6 @@
 package dev.spote.app.social
 
+import dev.spote.app.data.SpoteHttp
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
@@ -56,6 +57,15 @@ class SpoteSocialClient(
     private val wsClient: OkHttpClient = httpClient.newBuilder()
         .readTimeout(0, TimeUnit.SECONDS)
         .build()
+
+    /**
+     * Generación de la conexión activa. Cada [connect] la incrementa; los
+     * workers y `awaitClose` de una conexión vieja comprueban que siga siendo
+     * la activa antes de tocar [socket], [connecting] o [eventSink], así una
+     * limpieza tardía no apaga la conexión sucesora.
+     */
+    private val stateLock = Any()
+    private var generation = 0L
 
     @Volatile
     private var socket: WebSocket? = null
@@ -222,7 +232,17 @@ class SpoteSocialClient(
      * again. Only one collector should exist per client instance.
      */
     fun connect(scope: CoroutineScope): Flow<SocialEvent> = callbackFlow {
-        if (connecting) {
+        val myGeneration = synchronized(stateLock) {
+            if (connecting) {
+                null
+            } else {
+                connecting = true
+                stopping = false
+                ++generation
+            }
+        }
+
+        if (myGeneration == null) {
             trySend(SocialEvent.Error("social client is already connected"))
             trySend(SocialEvent.Disconnected("already connected", willRetry = false))
             close()
@@ -233,30 +253,39 @@ class SpoteSocialClient(
             config.clientKey.isNotEmpty() &&
             config.token.isNotEmpty()
         if (!hasCredentials) {
+            synchronized(stateLock) {
+                if (generation == myGeneration) connecting = false
+            }
             trySend(SocialEvent.Error("social client is not configured: log in first"))
             trySend(SocialEvent.Disconnected("missing credentials", willRetry = false))
             close()
             return@callbackFlow
         }
 
-        connecting = true
-        stopping = false
         connectionScope = scope
         eventSink = { event -> trySend(event) }
 
         val sender: (SocialEvent) -> Unit = { event -> trySend(event) }
         val worker = scope.launch {
-            runConnection(sender) { close() }
+            runConnection(myGeneration, sender) { close() }
         }
 
         awaitClose {
-            eventSink = null
-            connectionScope = null
-            stopping = true
+            // Solo limpia el estado si ninguna conexión nueva se abrió mientras
+            // tanto: un awaitClose tardío no debe apagar a la sucesora.
+            val staleSocket = synchronized(stateLock) {
+                if (generation == myGeneration) {
+                    eventSink = null
+                    connectionScope = null
+                    stopping = true
+                    connecting = false
+                    socket.also { socket = null }
+                } else {
+                    null
+                }
+            }
             worker.cancel()
-            socket?.close(CLOSE_NORMAL, "client closed")
-            socket = null
-            connecting = false
+            staleSocket?.close(CLOSE_NORMAL, "client closed")
         }
     }
 
@@ -311,9 +340,10 @@ class SpoteSocialClient(
      * connection loop notices the close.
      */
     fun disconnect() {
-        stopping = true
-        val current = socket
-        socket = null
+        val current = synchronized(stateLock) {
+            stopping = true
+            socket.also { socket = null }
+        }
         current?.close(CLOSE_NORMAL, "client closed")
     }
 
@@ -329,6 +359,7 @@ class SpoteSocialClient(
     // -----------------------------------------------------------------------
 
     private suspend fun runConnection(
+        myGeneration: Long,
         sender: (SocialEvent) -> Unit,
         closeFlow: () -> Unit,
     ) {
@@ -359,7 +390,20 @@ class SpoteSocialClient(
                 val activity = ActivityProbe(now())
                 val listener = SocialSocketListener(sender, opened, welcomed, closed, activity)
                 val webSocket = wsClient.newWebSocket(request, listener)
-                socket = webSocket
+                // Solo publica el socket si sigue siendo la generación activa;
+                // si ya hay una conexión más nueva, se cierra sin tocar su estado.
+                val published = synchronized(stateLock) {
+                    if (generation == myGeneration) {
+                        socket = webSocket
+                        true
+                    } else {
+                        false
+                    }
+                }
+                if (!published) {
+                    webSocket.cancel()
+                    return
+                }
 
                 // disconnect() may have run between newWebSocket and this point.
                 if (stopping) webSocket.close(CLOSE_NORMAL, "client closed")
@@ -401,7 +445,9 @@ class SpoteSocialClient(
                     closed.await()
                 }
 
-                socket = null
+                synchronized(stateLock) {
+                    if (generation == myGeneration && socket === webSocket) socket = null
+                }
 
                 if (stopping) {
                     sender(SocialEvent.Disconnected("closed by client", willRetry = false))
@@ -435,7 +481,9 @@ class SpoteSocialClient(
             sender(SocialEvent.Error(errorMessage(error)))
             sender(SocialEvent.Disconnected(errorMessage(error), willRetry = false))
         } finally {
-            socket = null
+            synchronized(stateLock) {
+                if (generation == myGeneration) socket = null
+            }
             closeFlow()
         }
     }
@@ -613,7 +661,7 @@ private fun backoffMs(attempt: Int): Long {
     return base + Random.nextLong(0L, 500L)
 }
 
-private fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
+private fun defaultHttpClient(): OkHttpClient = SpoteHttp.client.newBuilder()
     .connectTimeout(15, TimeUnit.SECONDS)
     .readTimeout(30, TimeUnit.SECONDS)
     .writeTimeout(15, TimeUnit.SECONDS)

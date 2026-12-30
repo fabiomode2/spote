@@ -1,7 +1,10 @@
 package dev.spote.app.ui
 
 import android.app.Application
+import android.content.Context
 import android.media.MediaMetadataRetriever
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
@@ -18,6 +21,7 @@ import dev.spote.app.data.EmptySpoteRepository
 import dev.spote.app.data.MockSpoteRepository
 import dev.spote.app.data.RustSpoteRepository
 import dev.spote.app.data.SearchHistory
+import dev.spote.app.data.SpoteCacheManager
 import dev.spote.app.data.SpoteRepository
 import dev.spote.app.logging.ActionLog
 import dev.spote.app.lyrics.LyricsRepository
@@ -31,6 +35,8 @@ import dev.spote.app.model.HomeState
 import dev.spote.app.model.LibraryFilter
 import dev.spote.app.model.LibraryState
 import dev.spote.app.model.LyricLine
+import dev.spote.app.model.LyricWord
+import dev.spote.app.model.PlaybackProgress
 import dev.spote.app.model.Playlist
 import dev.spote.app.model.PlayerState
 import dev.spote.app.model.RepeatMode
@@ -38,12 +44,14 @@ import dev.spote.app.model.SearchState
 import dev.spote.app.model.Tab
 import dev.spote.app.model.Track
 import dev.spote.app.playback.PlaybackConnection
+import dev.spote.app.playback.PlaybackErrorEvent
 import dev.spote.app.playback.PlaybackTrack
 import dev.spote.app.playback.PlaybackUiState
 import dev.spote.app.remote.RemoteDownloader
 import dev.spote.app.remote.RemoteResolver
 import dev.spote.app.remote.RemoteTrack
 import dev.spote.app.remote.ResolvedAudio
+import dev.spote.app.profile.ProfileStore
 import dev.spote.app.rust.RustBridge
 import dev.spote.app.rust.coverFor
 import java.io.File
@@ -62,30 +70,54 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 class AppViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val bridge: RustBridge? =
-        if (BuildConfig.USE_MOCK_DATA) null else RustBridge.create(application).getOrNull()
-    private val repo: SpoteRepository = when {
-        BuildConfig.USE_MOCK_DATA -> MockSpoteRepository()
-        bridge != null -> RustSpoteRepository(bridge)
-        else -> EmptySpoteRepository()
-    }
+    /**
+     * El motor nativo (JNA + SQLite abierto) se construye en [Dispatchers.IO]:
+     * dentro del constructor bloqueaba el primer frame entre 200 y 600 ms.
+     * Mientras llega, [repo] responde [EmptySpoteRepository] y la carga inicial
+     * espera a que esté listo.
+     */
+    @Volatile
+    private var bridge: RustBridge? = null
+
+    @Volatile
+    private var repoImpl: SpoteRepository = EmptySpoteRepository()
+    private val repo: SpoteRepository get() = repoImpl
+
     private val playback = PlaybackConnection(application)
     private val lyrics = LyricsRepository(application)
     /** El catálogo del core es bloqueante y los proveedores limitan peticiones. */
     private val catalogMutex = Mutex()
+    /** Dos descargas a la vez como mucho: veinte en paralelo daban 429 en NewPipe. */
+    private val downloadSemaphore = Semaphore(2)
     private var lyricsJob: Job? = null
     private var lyricsKey: String? = null
     private var searchJob: Job? = null
     private var remoteSearchJob: Job? = null
     private var artworkJob: Job? = null
+    /** Un solo `play(track)` vivo: pulsar A y luego B no deja que A pise a B. */
+    private var playJob: Job? = null
+    private var preResolveJob: Job? = null
+    private var sleepTimerJob: Job? = null
+    private var connectivityCallback: ConnectivityManager.NetworkCallback? = null
+    /** Una sola re-resolución por pista: sin tope, un enlace caducado era un bucle. */
+    private val reResolved = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** Pistas siguientes ya resueltas en background (evita repetir NewPipe). */
+    private val preResolved = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** true cuando el player ha tenido algo cargado alguna vez. */
+    private var sawPlaybackContent = false
     private val artworkAttempts = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     private val downloadJobs = java.util.concurrent.ConcurrentHashMap<String, Job>()
 
@@ -99,9 +131,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private suspend fun <T> withCatalog(block: suspend () -> T): T =
         withContext(Dispatchers.IO) { catalogMutex.withLock { block() } }
 
+    /** LRU acotado de búsquedas de catálogo: se consulta desde varios hilos. */
+    private val remoteCacheLock = Any()
     private val remoteCache = object : LinkedHashMap<String, CatalogSnapshot>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CatalogSnapshot>): Boolean =
             size > 40
+    }
+
+    private fun cachedCatalog(key: String): CatalogSnapshot? =
+        synchronized(remoteCacheLock) { remoteCache[key] }
+
+    private fun cacheCatalog(key: String, value: CatalogSnapshot) {
+        synchronized(remoteCacheLock) { remoteCache[key] = value }
+    }
+
+    private fun clearCatalogCache() {
+        synchronized(remoteCacheLock) { remoteCache.clear() }
     }
 
     private var knownLibraryRef: List<Track>? = null
@@ -126,13 +171,25 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     )
     val state: StateFlow<AppUiState> = _state.asStateFlow()
 
+    /**
+     * Posición/duración a 5 Hz, fuera de [state]: si viajara dentro de
+     * [AppUiState] toda la app recompondría cinco veces por segundo.
+     */
+    val progress: StateFlow<PlaybackProgress> = playback.progress
+        .map { PlaybackProgress(it.positionMs, it.durationMs) }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, PlaybackProgress())
+
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val messages: SharedFlow<String> = _messages.asSharedFlow()
 
+    private val _cacheSizeBytes = MutableStateFlow(0L)
+    /** Tamaño de las cachés de imagen, letra y medios. */
+    val cacheSizeBytes: StateFlow<Long> = _cacheSizeBytes.asStateFlow()
+
     init {
-        CoverPalettes.init(application, bridge)
-        SearchHistory.init(application)
-        FavoriteStore.init(application)
+        // Nada de I/O en el constructor: el bridge nativo, las preferencias y la
+        // biblioteca arrancan en background.
+        viewModelScope.launch(Dispatchers.IO) { initEngine(application) }
         viewModelScope.launch {
             SearchHistory.queries.collect { recent ->
                 _state.update { it.copy(search = it.search.copy(recentQueries = recent)) }
@@ -140,47 +197,332 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
         playback.connect(viewModelScope)
         viewModelScope.launch {
-            val startedAt = System.currentTimeMillis()
-            val loaded = withContext(Dispatchers.IO) {
-                val home = repo.home()
-                Loaded(
-                    home = home,
-                    search = repo.search(""),
-                    library = repo.library(),
-                    player = home.recent.firstOrNull()?.let(repo::playerFor) ?: PlayerState(),
-                )
+            playback.state.collect { playbackState ->
+                // Antes se ignoraba `current == null`, así que vaciar la cola o
+                // llamar a `stop()` dejaba el mini player con la pista anterior.
+                val mapped = playbackState.toPlayerState(_state.value.player)
+                if (mapped.track != null) sawPlaybackContent = true
+                // El primer snapshot del MediaController llega vacío y borraría la
+                // pista con la que arranca el mini player; una cola vacía de
+                // verdad (stop, borrar todo) sí se aplica.
+                if (mapped.track == null && !sawPlaybackContent) return@collect
+                _state.update { ui -> ui.copy(player = mapped) }
+                mapped.track?.let(::requestLyrics)
             }
-            ActionLog.log(
-                "library.load",
-                "ms" to (System.currentTimeMillis() - startedAt),
-                "tracks" to loaded.library.tracks.size,
-                "albums" to loaded.library.albums.size,
-                "playlists" to loaded.library.playlists.size,
-                "mock" to BuildConfig.USE_MOCK_DATA,
-            )
-            _state.update {
-                it.copy(
-                    home = loaded.home,
-                    search = loaded.search.copy(recentQueries = it.search.recentQueries),
-                    library = loaded.library,
-                    player = loaded.player,
-                )
-            }
-            backfillArtwork()
         }
         viewModelScope.launch {
-            playback.state.collect { playbackState ->
-                if (playbackState.current != null) {
-                    _state.update { ui -> ui.copy(player = playbackState.toPlayerState(ui.player)) }
-                    _state.value.player.track?.let(::requestLyrics)
-                }
-            }
+            playback.errors.collect { event -> handlePlaybackError(event) }
         }
+        observeProgress()
+        observeConnectivity()
+        refreshCacheSize()
+    }
+
+    /** Arranque pesado (JNA, SQLite, SharedPreferences): nunca en el hilo principal. */
+    private suspend fun initEngine(application: Application) {
+        val created = if (BuildConfig.USE_MOCK_DATA) {
+            null
+        } else {
+            RustBridge.create(application).getOrNull()
+        }
+        bridge = created
+        repoImpl = when {
+            BuildConfig.USE_MOCK_DATA -> MockSpoteRepository()
+            created != null -> RustSpoteRepository(created)
+            else -> EmptySpoteRepository()
+        }
+        ProfileStore.init(application)
+        CoverPalettes.init(application, created)
+        SearchHistory.init(application)
+        FavoriteStore.init(application)
+        loadInitialLibrary()
+    }
+
+    private suspend fun loadInitialLibrary() {
+        val startedAt = System.currentTimeMillis()
+        val home = runCatching { repo.home() }.getOrElse { EmptySpoteRepository().home() }
+        val library = runCatching { repo.library() }.getOrElse { EmptySpoteRepository().library() }
+        val search = runCatching { repo.search("") }.getOrDefault(SearchState())
+        val player = home.recent.firstOrNull()?.let { track ->
+            runCatching { repo.playerFor(track) }.getOrDefault(PlayerState(track = track))
+        } ?: PlayerState()
+        ActionLog.log(
+            "library.load",
+            "ms" to (System.currentTimeMillis() - startedAt),
+            "tracks" to library.tracks.size,
+            "albums" to library.albums.size,
+            "playlists" to library.playlists.size,
+            "mock" to BuildConfig.USE_MOCK_DATA,
+        )
+        _state.update {
+            it.copy(
+                home = home,
+                search = search.copy(recentQueries = it.search.recentQueries),
+                library = library,
+                player = player,
+            )
+        }
+        backfillArtwork()
     }
 
     override fun onCleared() {
+        connectivityCallback?.let { callback ->
+            runCatching {
+                val manager = getApplication<Application>()
+                    .getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                manager?.unregisterNetworkCallback(callback)
+            }
+        }
+        connectivityCallback = null
         playback.release()
         super.onCleared()
+    }
+
+    // ------------------------------------------------- reproducción: ajustes
+
+    fun setPlaybackSpeed(speed: Float) {
+        if (!speed.isFinite() || speed <= 0f) return
+        playback.setPlaybackSpeed(speed)
+        _state.update { it.copy(player = it.player.copy(playbackSpeed = speed)) }
+    }
+
+    fun setSkipSilence(enabled: Boolean) {
+        playback.setSkipSilence(enabled)
+        _state.update { it.copy(player = it.player.copy(skipSilence = enabled)) }
+    }
+
+    /** `null` o `<= 0` cancela el temporizador. */
+    fun setSleepTimer(minutes: Int?) {
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+        if (minutes == null || minutes <= 0) {
+            _state.update { it.copy(player = it.player.copy(sleepTimerEndMs = null)) }
+            return
+        }
+        val now = System.currentTimeMillis()
+        val endMs = now + minutes * 60_000L
+        _state.update { it.copy(player = it.player.copy(sleepTimerEndMs = endMs)) }
+        sleepTimerJob = viewModelScope.launch {
+            delay(minutes * 60_000L)
+            if (playback.connected.value) playback.setPlaying(false)
+            _state.update {
+                it.copy(
+                    player = it.player.copy(isPlaying = false, sleepTimerEndMs = null),
+                )
+            }
+            _messages.emit("Temporizador: reproducción pausada")
+        }
+    }
+
+    /** Desplazamiento manual de la letra (positivo = la letra va por detrás). */
+    fun setLyricsOffset(offsetMs: Long) {
+        _state.update { it.copy(player = it.player.copy(lyricsOffsetMs = offsetMs)) }
+    }
+
+    fun clearQueue() {
+        ActionLog.log("queue.clear")
+        playback.stop()
+        _state.update { state ->
+            state.copy(
+                player = state.player.copy(
+                    track = null,
+                    isPlaying = false,
+                    isBuffering = false,
+                    positionMs = 0L,
+                    durationMs = 0L,
+                    queue = emptyList(),
+                    activeIndex = -1,
+                    lyrics = emptyList(),
+                    lyricsSynced = false,
+                    lyricsSource = null,
+                    lyricsLoading = false,
+                ),
+            )
+        }
+        lyricsKey = null
+        lyricsJob?.cancel()
+    }
+
+    // ------------------------------------------------------- caché del disco
+
+    fun refreshCacheSize() {
+        viewModelScope.launch {
+            val bytes = withContext(Dispatchers.IO) {
+                runCatching { SpoteCacheManager.measureTotalBytes(getApplication()) }.getOrDefault(0L)
+            }
+            _cacheSizeBytes.value = bytes
+        }
+    }
+
+    fun clearAppCache() {
+        viewModelScope.launch {
+            _messages.emit("Limpiando caché…")
+            val freed = withContext(Dispatchers.IO) {
+                runCatching { SpoteCacheManager.clearAll(getApplication()) }.getOrDefault(0L)
+            }
+            artworkAttempts.clear()
+            _cacheSizeBytes.value = 0L
+            ActionLog.log("cache.clear", "freed" to freed)
+            _messages.emit(
+                if (freed > 0L) "Caché liberada: ${formatBytes(freed)}" else "La caché ya estaba vacía",
+            )
+        }
+    }
+
+    private fun formatBytes(bytes: Long): String = when {
+        bytes <= 0L -> "0 MB"
+        bytes >= 1_000_000_000 -> String.format(Locale.US, "%.1f GB", bytes / 1_000_000_000.0)
+        bytes >= 1_000_000 -> String.format(Locale.US, "%.0f MB", bytes / 1_000_000.0)
+        else -> String.format(Locale.US, "%.0f KB", bytes / 1_000.0)
+    }
+
+    // --------------------------------------------------- red y recuperación
+
+    /** Un solo callback de conectividad; en Robolectric falla y se ignora. */
+    private fun observeConnectivity() {
+        val context = getApplication<Application>()
+        val manager = runCatching {
+            context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        }.getOrNull() ?: return
+        val online = runCatching { manager.activeNetwork != null }.getOrDefault(true)
+        _state.update { it.copy(isOffline = !online) }
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                _state.update { it.copy(isOffline = false) }
+            }
+
+            override fun onLost(network: Network) {
+                _state.update { it.copy(isOffline = true) }
+            }
+
+            override fun onUnavailable() {
+                _state.update { it.copy(isOffline = true) }
+            }
+        }
+        val registered = runCatching {
+            manager.registerDefaultNetworkCallback(callback)
+            true
+        }.getOrDefault(false)
+        if (registered) connectivityCallback = callback
+    }
+
+    /**
+     * Los enlaces directos (YouTube/SoundCloud) caducan: si el player falla con
+     * 403/410 o un error de E/S de la fuente, se re-resuelve la pista una sola
+     * vez, se sustituye el item y se sigue por donde iba.
+     */
+    private suspend fun handlePlaybackError(event: PlaybackErrorEvent) {
+        val key = event.trackKey
+        ActionLog.log(
+            "playback.error",
+            "key" to key,
+            "code" to event.errorCode,
+            "expired" to event.isHttpExpired,
+            "message" to event.message,
+        )
+        val track = _state.value.player.track
+        val retryable = event.isHttpExpired &&
+            key != null &&
+            track?.key == key &&
+            track.isRemote &&
+            reResolved.add(key)
+        if (retryable) {
+            val resolved = runCatching {
+                withContext(Dispatchers.IO) { resolveRemoteAudio(track) }
+            }.getOrNull()
+            val playable = resolved?.let { audio ->
+                track.copy(
+                    streamUrl = audio.url,
+                    streamMimeType = audio.mimeType,
+                    durationMs = if (track.durationMs > 0L) track.durationMs else audio.durationMs,
+                )
+            }?.toPlaybackTrack()
+            val index = playback.state.value.currentIndex
+            if (playable != null && index >= 0 && playback.replaceMediaItem(index, playable)) {
+                _state.update { ui ->
+                    ui.copy(
+                        player = ui.player.copy(
+                            track = ui.player.track?.copy(
+                                streamUrl = playable.uri,
+                                streamMimeType = playable.mimeType,
+                            ),
+                            error = null,
+                        ),
+                    )
+                }
+                playback.setPlaying(true)
+                _messages.emit("Reconectando «${track.title}»…")
+                return
+            }
+        }
+        _state.update { it.copy(player = it.player.copy(error = event.message)) }
+        _messages.emit("Error de reproducción: ${event.message}")
+    }
+
+    /**
+     * Pre-resuelve la siguiente pista cuando quedan entre 1 y 18 s: el salto
+     * automático no paga entonces el "Resolviendo…" de NewPipe.
+     */
+    private fun observeProgress() {
+        viewModelScope.launch {
+            progress.collect { current ->
+                val playerState = playback.state.value
+                if (!playerState.isPlaying || current.durationMs <= 0L) return@collect
+                val remaining = current.durationMs - current.positionMs
+                if (remaining < PRE_RESOLVE_FROM_MS || remaining > PRE_RESOLVE_TO_MS) return@collect
+                if (preResolveJob?.isActive == true) return@collect
+                val nextIndex = playerState.currentIndex + 1
+                if (nextIndex !in playerState.queue.indices) return@collect
+                val nextKey = playerState.queue[nextIndex].key
+                val nextTrack = _state.value.player.queue.getOrNull(nextIndex)
+                    ?.takeIf { it.key == nextKey }
+                    ?: findTrack(nextKey)
+                    ?: return@collect
+                if (!nextTrack.isRemote || nextTrack.localPath != null) return@collect
+                if (nextTrack.streamUrl != null) return@collect
+                if (nextKey in preResolved) return@collect
+                preResolveJob = viewModelScope.launch {
+                    val audio = runCatching {
+                        withContext(Dispatchers.IO) { resolveRemoteAudio(nextTrack) }
+                    }.getOrNull() ?: return@launch
+                    val resolved = nextTrack.copy(
+                        streamUrl = audio.url,
+                        streamMimeType = audio.mimeType,
+                        durationMs = if (nextTrack.durationMs > 0L) {
+                            nextTrack.durationMs
+                        } else {
+                            audio.durationMs
+                        },
+                    )
+                    val playable = resolved.toPlaybackTrack() ?: return@launch
+                    if (!playback.replaceMediaItem(nextIndex, playable)) return@launch
+                    preResolved += nextKey
+                    _state.update { ui ->
+                        ui.copy(
+                            player = ui.player.copy(
+                                queue = ui.player.queue.map { item ->
+                                    if (item.key == resolved.key) {
+                                        item.copy(
+                                            streamUrl = resolved.streamUrl,
+                                            streamMimeType = resolved.streamMimeType,
+                                            durationMs = resolved.durationMs,
+                                        )
+                                    } else {
+                                        item
+                                    }
+                                },
+                            ),
+                        )
+                    }
+                    ActionLog.log(
+                        "playback.preresolve",
+                        "index" to nextIndex,
+                        "key" to resolved.key,
+                        "title" to resolved.title,
+                    )
+                }
+            }
+        }
     }
 
     fun setQuery(query: String) {
@@ -233,7 +575,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val normalized = trimmed.lowercase(Locale.ROOT)
-        remoteCache[normalized]?.let { cached ->
+        cachedCatalog(normalized)?.let { cached ->
             val refreshed = withFavorites(cached)
             _state.update {
                 it.copy(
@@ -258,7 +600,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 withCatalog { CatalogClient.search(trimmed, 20) }
             }
             val catalog = withFavorites(result.getOrDefault(CatalogSnapshot()))
-            if (result.isSuccess) remoteCache[normalized] = catalog
+            if (result.isSuccess) cacheCatalog(normalized, catalog)
             ActionLog.log(
                 "search.catalog",
                 "query" to trimmed,
@@ -302,7 +644,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     fun clearSearch() {
         searchJob?.cancel()
         remoteSearchJob?.cancel()
-        remoteCache.clear()
+        clearCatalogCache()
         _state.update {
             it.copy(search = SearchState(query = "", recentQueries = it.search.recentQueries))
         }
@@ -320,9 +662,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _state.update { it.copy(library = it.library.copy(isGrid = !it.library.isGrid)) }
     }
 
-    private val albumCache = mutableMapOf<String, Album>()
-    private val artistTracksCache = mutableMapOf<String, List<Track>>()
-    private val artistAlbumsCache = mutableMapOf<String, List<Album>>()
+    // Se escriben desde corrutinas de IO (carga progresiva de créditos) y se
+    // leen desde composición: mapas sincronizados, no `mutableMapOf`.
+    private val albumCache = java.util.concurrent.ConcurrentHashMap<String, Album>()
+    private val artistTracksCache = java.util.concurrent.ConcurrentHashMap<String, List<Track>>()
+    private val artistAlbumsCache = java.util.concurrent.ConcurrentHashMap<String, List<Album>>()
 
     fun cacheAlbum(album: Album) {
         albumCache[album.id] = album
@@ -368,6 +712,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 "tracks" to (album?.tracks?.size ?: 0),
                 "error" to result.exceptionOrNull()?.message,
             )
+            // El álbum se pinta en cuanto llega el tracklist: los créditos de
+            // interpretación tardaban 5-15 s y dejaban la pantalla en "Cargando".
             _state.update { state ->
                 state.copy(
                     albumDetails = if (album != null) {
@@ -383,7 +729,33 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     },
                 )
             }
-            if (album != null) albumCache[id] = album
+            if (album != null) {
+                albumCache[id] = album
+                if (needsCredits(album)) enrichAlbumInBackground(id, album)
+            }
+        }
+    }
+
+    /** Solo merece la pena si hay proveedor por pista y faltan invitados. */
+    private fun needsCredits(album: Album): Boolean = album.tracks.any { track ->
+        track.providerId != null && track.artists.size <= 1
+    }
+
+    /** Completa los créditos sin bloquear la apertura del álbum. */
+    private fun enrichAlbumInBackground(id: String, album: Album) {
+        viewModelScope.launch {
+            val enriched = runCatching {
+                withContext(Dispatchers.IO) { enrichAlbumCredits(album) }
+            }.getOrNull() ?: return@launch
+            albumCache[id] = enriched
+            _state.update { state ->
+                if (state.albumDetails[id] == null) {
+                    state
+                } else {
+                    state.copy(albumDetails = state.albumDetails + (id to enriched))
+                }
+            }
+            ActionLog.log("album.credits", "id" to id, "tracks" to enriched.tracks.size)
         }
     }
 
@@ -398,10 +770,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 withCatalog { CatalogClient.findAlbum(title, artist) }
             }.getOrNull()
             if (album != null) {
-                val enriched = enrichAlbumCredits(album)
-                return enriched.copy(
-                    tracks = enriched.tracks.map { localizeTrack(it) },
-                    trackCount = enriched.tracks.size,
+                return album.copy(
+                    tracks = album.tracks.map { localizeTrack(it) },
+                    trackCount = album.tracks.size,
                 )
             }
             val key = normalizeName(artist)
@@ -420,10 +791,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val parts = id.removePrefix("catalog:").split(":", limit = 2)
             require(parts.size == 2 && parts.all { it.isNotBlank() }) { "álbum de catálogo inválido" }
             val album = withCatalog { CatalogClient.album(parts[0], parts[1]) }
-            val enriched = enrichAlbumCredits(album)
-            return enriched.copy(
-                tracks = enriched.tracks.map { localizeTrack(it) },
-                trackCount = enriched.tracks.size,
+            return album.copy(
+                tracks = album.tracks.map { localizeTrack(it) },
+                trackCount = album.tracks.size,
             )
         }
 
@@ -451,7 +821,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         )
         val catalog = runCatching {
             withCatalog { CatalogClient.findAlbum(local.title, local.artist) }
-        }.getOrNull()?.let { enrichAlbumCredits(it) }
+        }.getOrNull()
         return mergeAlbum(local, catalog)
     }
 
@@ -733,9 +1103,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun normalizeName(value: String): String =
         java.text.Normalizer.normalize(value, java.text.Normalizer.Form.NFD)
-            .replace(Regex("\\p{M}+"), "")
+            .replace(DIACRITICS, "")
             .lowercase(Locale.ROOT)
-            .replace(Regex("[^a-z0-9]+"), " ")
+            .replace(NON_ALNUM, " ")
             .trim()
 
     fun playlist(id: String): Playlist? {
@@ -745,6 +1115,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     fun play(track: Track) {
         ensureArtwork(track)
+        reResolved.clear()
         ActionLog.log(
             "play.track",
             "key" to track.key,
@@ -752,17 +1123,26 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             "artist" to track.artist,
             "remote" to (track.remoteUrl != null),
         )
-        if (track.isRemote && track.localPath == null) {
-            playRemote(track)
-            return
+        // Cancelar el intento anterior: con dos pulsaciones rápidas (A → B) la
+        // resolución de A seguía viva y acababa pintando y sonando sobre B.
+        playJob?.cancel()
+        preResolved.clear()
+        playJob = viewModelScope.launch {
+            if (track.isRemote && track.localPath == null) {
+                playRemote(track)
+            } else {
+                playLocal(track)
+            }
         }
-        val next = repo.playerFor(track).copy(isPlaying = false)
+    }
+
+    private suspend fun playLocal(track: Track) {
+        // `playerFor` arma la cola con la biblioteca: SQLite, nunca en el main.
+        val next = withContext(Dispatchers.IO) { repo.playerFor(track) }.copy(isPlaying = false)
         _state.update { it.copy(player = next) }
         val playable = next.queue.mapNotNull { it.toPlaybackTrack() }
         if (playable.isEmpty()) {
-            viewModelScope.launch {
-                _messages.emit("Esta pista no tiene archivo local todavía")
-            }
+            _messages.emit("Esta pista no tiene archivo local todavía")
             return
         }
         val index = playable.indexOfFirst { it.key == track.key }.coerceAtLeast(0)
@@ -772,7 +1152,13 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Reproduce un álbum entero cuando todas sus pistas están descargadas. */
     fun playAlbum(album: Album, shuffle: Boolean = false) {
-        val ordered = if (shuffle) album.tracks.shuffled() else album.tracks
+        playTracks(album.tracks, shuffle)
+    }
+
+    /** Cola explícita (álbum, artista, playlist): la reproduce entera. */
+    fun playTracks(tracks: List<Track>, shuffle: Boolean = false) {
+        if (tracks.isEmpty()) return
+        val ordered = if (shuffle) tracks.shuffled() else tracks
         val first = ordered.firstOrNull() ?: return
         if (ordered.any { it.localPath == null }) {
             play(first)
@@ -794,6 +1180,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     shuffle = shuffle,
                     repeat = it.player.repeat,
                     queue = ordered,
+                    playbackSpeed = it.player.playbackSpeed,
+                    skipSilence = it.player.skipSilence,
+                    sleepTimerEndMs = it.player.sleepTimerEndMs,
+                    lyricsOffsetMs = it.player.lyricsOffsetMs,
+                    activeIndex = ordered.indexOfFirst { item -> item.key == first.key },
                 ),
             )
         }
@@ -829,50 +1220,64 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         return RemoteResolver.resolve(best)
     }
 
-    private fun playRemote(track: Track) {
-        viewModelScope.launch {
-            _messages.emit("Resolviendo «${track.title}»…")
-            val result = runCatching { resolveRemoteAudio(track) }
-            val audio = result.getOrNull()
-            if (audio == null) {
-                _messages.emit(
-                    "No se pudo reproducir: ${result.exceptionOrNull()?.message ?: "error de red"}",
-                )
-                return@launch
-            }
-            val resolved = track.copy(
-                streamUrl = audio.url,
-                streamMimeType = audio.mimeType,
-                album = track.album ?: audio.album,
-                durationMs = if (track.durationMs > 0L) track.durationMs else audio.durationMs,
-                cover = track.cover.remoteUrl?.let { track.cover }
-                    ?: coverFor(audio.title, null, audio.thumbnailUrl),
-                sourceLabel = track.sourceLabel ?: "YouTube",
-            )
-            _state.update { ui ->
-                ui.copy(
-                    player = PlayerState(
-                        track = resolved,
-                        isPlaying = true,
-                        positionMs = 0L,
-                        durationMs = resolved.durationMs,
-                        shuffle = ui.player.shuffle,
-                        repeat = ui.player.repeat,
-                        queue = listOf(resolved),
-                    ),
-                )
-            }
-            rememberInLibrary(resolved)
-            enrichTrackCredits(resolved)
-            requestLyrics(resolved)
-            val playbackTrack = resolved.toPlaybackTrack()
-            if (playbackTrack == null) {
-                _messages.emit("El stream resuelto no es reproducible")
-                return@launch
-            }
-            playback.playQueue(listOf(playbackTrack), 0)
+    private suspend fun playRemote(track: Track) {
+        _messages.emit("Resolviendo «${track.title}»…")
+        val result = runCatching {
+            withContext(Dispatchers.IO) { resolveRemoteAudio(track) }
         }
+        val audio = result.getOrNull()
+        if (audio == null) {
+            _messages.emit(
+                "No se pudo reproducir: ${result.exceptionOrNull()?.message ?: "error de red"}",
+            )
+            return
+        }
+        val resolved = track.copy(
+            streamUrl = audio.url,
+            streamMimeType = audio.mimeType,
+            album = track.album ?: audio.album,
+            durationMs = if (track.durationMs > 0L) track.durationMs else audio.durationMs,
+            cover = track.cover.remoteUrl?.let { track.cover }
+                ?: coverFor(audio.title, null, audio.thumbnailUrl),
+            sourceLabel = track.sourceLabel ?: "YouTube",
+        )
+        _state.update { ui ->
+            ui.copy(
+                player = nextPlayerState(ui.player, resolved, playing = true, queue = listOf(resolved)),
+            )
+        }
+        rememberInLibrary(resolved)
+        enrichTrackCredits(resolved)
+        requestLyrics(resolved)
+        val playbackTrack = resolved.toPlaybackTrack()
+        if (playbackTrack == null) {
+            _messages.emit("El stream resuelto no es reproducible")
+            return
+        }
+        playback.playQueue(listOf(playbackTrack), 0)
     }
+
+    /** Pista nueva conservando los ajustes que el usuario ya eligió. */
+    private fun nextPlayerState(
+        previous: PlayerState,
+        track: Track,
+        playing: Boolean,
+        queue: List<Track> = previous.queue,
+        positionMs: Long = 0L,
+    ): PlayerState = PlayerState(
+        track = track,
+        isPlaying = playing,
+        positionMs = positionMs,
+        durationMs = track.durationMs,
+        shuffle = previous.shuffle,
+        repeat = previous.repeat,
+        queue = queue,
+        playbackSpeed = previous.playbackSpeed,
+        skipSilence = previous.skipSilence,
+        sleepTimerEndMs = previous.sleepTimerEndMs,
+        lyricsOffsetMs = previous.lyricsOffsetMs,
+        activeIndex = queue.indexOfFirst { it.key == track.key },
+    )
 
     /** Completa artistas invitados del catálogo sin bloquear la reproducción. */
     private fun enrichTrackCredits(track: Track) {
@@ -962,7 +1367,21 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 album = track.album,
                 durationMs = track.durationMs,
             )
-            val lines = doc?.lines.orEmpty().map { LyricLine(it.startMs, it.text) }
+            // Los tiempos por palabra (LRC enriquecido) no se tiran: son lo que
+            // permite el barrido karaoke de la pantalla de reproducción.
+            val lines = doc?.lines.orEmpty().map { line ->
+                LyricLine(
+                    startMs = line.startMs,
+                    text = line.text,
+                    words = line.words.map { word ->
+                        LyricWord(
+                            startMs = word.startMs,
+                            endMs = word.endMs ?: word.startMs,
+                            text = word.text,
+                        )
+                    },
+                )
+            }
             _state.update { ui ->
                 if (ui.player.track?.key == track.key) {
                     ui.copy(
@@ -1090,11 +1509,37 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             "tracks" to tracks.size,
         )
         viewModelScope.launch {
-            tracks.forEach { track ->
-                val current = findTrack(track.key) ?: track
-                val isFavorite = current.favorite || FavoriteStore.isFavorite(track.key)
-                if (isFavorite != target) toggleFavorite(track.key)
+            // Antes se llamaba a `toggleFavorite` por pista: N `refreshFromRepo()`
+            // en paralelo, cada uno con su lectura completa de SQLite.
+            val remoteToggled = mutableListOf<String>()
+            val localToggled = mutableListOf<String>()
+            withContext(Dispatchers.IO) {
+                tracks.forEach { track ->
+                    val current = findTrack(track.key) ?: track
+                    val isFavorite = current.favorite || FavoriteStore.isFavorite(track.key)
+                    if (isFavorite == target) return@forEach
+                    if (current.isRemote) {
+                        FavoriteStore.toggle(track.key)
+                        remoteToggled += track.key
+                    } else {
+                        localToggled += track.key
+                    }
+                }
+                bridge?.let { engine ->
+                    localToggled.forEach { key -> runCatching { engine.toggleFavorite(key) } }
+                }
             }
+            val changed = remoteToggled + localToggled
+            if (changed.isEmpty()) return@launch
+            _state.update { state ->
+                changed.fold(state) { acc, key ->
+                    acc.mapTrack(key) { track -> track.copy(favorite = target) }
+                }
+            }
+            changed.forEach { key ->
+                findTrack(key)?.let { knownTracks = knownTracks + (key to it) }
+            }
+            if (localToggled.isNotEmpty()) refreshFromRepo()
         }
     }
 
@@ -1109,9 +1554,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
         _state.update { state -> state.mapTrack(key) { it.copy(favorite = next) } }
         knownTracks = knownTracks + (key to current.copy(favorite = next))
-        if (bridge != null) {
+        val engine = bridge
+        if (engine != null) {
             viewModelScope.launch(Dispatchers.IO) {
-                val result = runCatching { bridge.toggleFavorite(key) }
+                val result = runCatching { engine.toggleFavorite(key) }
                 ActionLog.log(
                     "favorite.result",
                     "track" to key,
@@ -1172,58 +1618,95 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         val job = viewModelScope.launch {
-            ActionLog.log("download.start", "key" to track.key, "title" to track.title)
-            _messages.emit("Descargando «${track.title}»…")
-            publish(0f, DownloadStatus.Resolving)
-            val audio = runCatching { resolveRemoteAudio(track) }
-                .getOrElse { error ->
-                    publish(0f, DownloadStatus.Failed, error.message ?: "error de red")
-                    return@launch
-                }
-            if (audio.isHls) {
-                publish(0f, DownloadStatus.Failed, "Solo está en HLS: se puede reproducir, no descargar")
-                return@launch
-            }
-            val artPath = ArtworkResolver.downloadThumbnail(
+            // Dos descargas simultáneas como mucho: descargar un álbum lanzaba
+            // veinte resoluciones a la vez y NewPipe devolvía 429.
+            downloadSemaphore.withPermit { runDownload(track, ::publish) }
+        }
+        downloadJobs[track.key] = job
+        // `remove(key, job)`: con `remove(key)` el `invokeOnCompletion` de un job
+        // cancelado borraba la entrada del nuevo, dejando dos descargas del
+        // mismo fichero y `cancelDownload` sin efecto.
+        job.invokeOnCompletion { downloadJobs.remove(track.key, job) }
+    }
+
+    /** Cuerpo de la descarga, ya con el permiso del [downloadSemaphore]. */
+    private suspend fun runDownload(
+        track: Track,
+        publish: (Float, DownloadStatus, String?) -> Unit,
+    ) {
+        ActionLog.log("download.start", "key" to track.key, "title" to track.title)
+        _messages.emit("Descargando «${track.title}»…")
+        publish(0f, DownloadStatus.Resolving, null)
+        val audio = runCatching {
+            withContext(Dispatchers.IO) { resolveRemoteAudio(track) }
+        }.getOrElse { error ->
+            publish(0f, DownloadStatus.Failed, error.message ?: "error de red")
+            return
+        }
+        if (audio.isHls) {
+            publish(0f, DownloadStatus.Failed, "Solo está en HLS: se puede reproducir, no descargar")
+            return
+        }
+        val artPath = withContext(Dispatchers.IO) {
+            ArtworkResolver.downloadThumbnail(
                 context = getApplication(),
                 key = track.key,
                 url = track.cover.remoteUrl ?: audio.thumbnailUrl,
             )
-            publish(0f, DownloadStatus.Downloading)
+        }
+        publish(0f, DownloadStatus.Downloading, null)
+        var lastProgress = -1f
+        val file = withContext(Dispatchers.IO) {
+            // `mkdirs()` y la escritura del fichero no van en el main thread.
             val dir = File(getApplication<Application>().filesDir, "media").apply { mkdirs() }
-            var lastProgress = -1f
-            val file = RemoteDownloader.download(audio, dir) { progress ->
+            RemoteDownloader.download(audio, dir) { progress ->
                 if (progress - lastProgress >= 0.01f || progress >= 1f) {
                     lastProgress = progress
-                    publish(progress, DownloadStatus.Downloading)
+                    publish(progress, DownloadStatus.Downloading, null)
                 }
-            }.getOrElse { error ->
-                publish(lastProgress.coerceAtLeast(0f), DownloadStatus.Failed, error.message ?: "error de red")
-                return@launch
             }
-            val engine = bridge
-            if (engine == null) {
-                publish(1f, DownloadStatus.Failed, "La biblioteca local no está disponible")
-                return@launch
+        }.getOrElse { error ->
+            publish(lastProgress.coerceAtLeast(0f), DownloadStatus.Failed, error.message ?: "error de red")
+            return
+        }
+        val engine = bridge
+        if (engine == null) {
+            publish(1f, DownloadStatus.Failed, "La biblioteca local no está disponible")
+            return
+        }
+        publish(1f, DownloadStatus.Importing, null)
+        val durationMs = if (track.durationMs > 0L) track.durationMs else audio.durationMs
+        val newKey = withContext(Dispatchers.IO) {
+            engine.importLocalWithKey(
+                key = track.key,
+                path = file.absolutePath,
+                title = track.title.ifBlank { audio.title },
+                artist = track.artist.ifBlank { audio.artist },
+                album = track.album ?: audio.album,
+                durationMs = durationMs,
+                artPath = artPath,
+            )
+        }
+        val wantsFavorite = track.favorite || FavoriteStore.isFavorite(track.key)
+        if (wantsFavorite) {
+            // Solo si la copia nueva no lo es ya: el core devuelve `true` cuando
+            // la pista ESTABA marcada, así que togglear a ciegas la desmarcaba.
+            val alreadyFavorite = withContext(Dispatchers.IO) {
+                runCatching {
+                    engine.findTrackByMeta(
+                        artist = track.artist.ifBlank { audio.artist },
+                        title = track.title.ifBlank { audio.title },
+                        durationMs = durationMs,
+                    )?.favorite == true
+                }.getOrDefault(false)
             }
-            publish(1f, DownloadStatus.Importing)
-            val newKey = withContext(Dispatchers.IO) {
-                engine.importLocalWithKey(
-                    key = track.key,
-                    path = file.absolutePath,
-                    title = track.title.ifBlank { audio.title },
-                    artist = track.artist.ifBlank { audio.artist },
-                    album = track.album ?: audio.album,
-                    durationMs = if (track.durationMs > 0L) track.durationMs else audio.durationMs,
-                    artPath = artPath,
-                )
-            }
-            if (FavoriteStore.isFavorite(track.key)) {
+            if (!alreadyFavorite) {
                 withContext(Dispatchers.IO) {
                     runCatching { engine.toggleFavorite(newKey) }
                 }
-                FavoriteStore.remove(track.key)
             }
+            FavoriteStore.remove(track.key)
+        }
             refreshFromRepo()
             _state.update { current ->
                 current.copy(
@@ -1235,22 +1718,34 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                     ),
                 )
             }
-            val label = audio.title.ifBlank { track.title }
-            ActionLog.log(
-                "download.done",
-                "key" to track.key,
-                "title" to label,
-                "bytes" to file.length(),
-                "hls" to audio.isHls,
-                "art" to (artPath != null),
-            )
-            _messages.emit("Descargada «$label»")
+        val label = audio.title.ifBlank { track.title }
+        val bytes = withContext(Dispatchers.IO) { file.length() }
+        ActionLog.log(
+            "download.done",
+            "key" to track.key,
+            "title" to label,
+            "bytes" to bytes,
+            "hls" to audio.isHls,
+            "art" to (artPath != null),
+        )
+        _messages.emit("Descargada «$label»")
+    }
+
+    /** Reintenta una descarga que quedó en [DownloadStatus.Failed]. */
+    fun retryDownload(key: String) {
+        val failed = _state.value.downloads[key]?.takeIf {
+            it.status == DownloadStatus.Failed
+        } ?: _state.value.downloads[key]
+        _state.update { it.copy(downloads = it.downloads - key) }
+        val track = findTrack(key)
+        if (track == null) {
+            viewModelScope.launch {
+                _messages.emit("«${failed?.title ?: key}» ya no está disponible para descargar")
+            }
+            return
         }
-        downloadJobs[track.key] = job
-        // `remove(key, job)`: con `remove(key)` el `invokeOnCompletion` de un job
-        // cancelado borraba la entrada del nuevo, dejando dos descargas del
-        // mismo fichero y `cancelDownload` sin efecto.
-        job.invokeOnCompletion { downloadJobs.remove(track.key, job) }
+        ActionLog.log("download.retry", "key" to key)
+        downloadRemote(track)
     }
 
     /** Fusiona duplicados del core con copia de seguridad previa. */
@@ -1261,24 +1756,31 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 _messages.emit("No hay canciones duplicadas")
                 return@launch
             }
-            val backupDir = File(getApplication<Application>().filesDir, "backups").apply { mkdirs() }
-            val backup = File(backupDir, "spote-before-dedupe-${System.currentTimeMillis()}.db")
-            val backedUp = withContext(Dispatchers.IO) { repo.backupLibrary(backup.absolutePath) }
+            // `mkdirs()` y el barrido de copias viejas son disco puro: fuera del main.
+            val backedUp = withContext(Dispatchers.IO) {
+                val backupDir = File(getApplication<Application>().filesDir, "backups")
+                backupDir.mkdirs()
+                val backup = File(backupDir, "spote-before-dedupe-${System.currentTimeMillis()}.db")
+                val ok = repo.backupLibrary(backup.absolutePath)
+                if (ok) {
+                    backupDir.listFiles()
+                        ?.filter { it.name.startsWith("spote-before-dedupe-") }
+                        ?.sortedByDescending { it.lastModified() }
+                        ?.drop(3)
+                        ?.forEach { runCatching { it.delete() } }
+                }
+                ok
+            }
             if (!backedUp) {
                 _messages.emit("No se pudo crear la copia de seguridad")
                 return@launch
             }
-            backupDir.listFiles()
-                ?.filter { it.name.startsWith("spote-before-dedupe-") }
-                ?.sortedByDescending { it.lastModified() }
-                ?.drop(3)
-                ?.forEach { runCatching { it.delete() } }
             val merged = withContext(Dispatchers.IO) { repo.mergeDuplicates() }
             ActionLog.log(
                 "library.dedupe",
                 "candidates" to count,
                 "merged" to merged,
-                "backup" to backup.absolutePath,
+                "backup" to true,
             )
             refreshFromRepo()
             _messages.emit(
@@ -1371,7 +1873,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun ensureArtwork(track: Track) {
         if (track.cover.localPath != null || track.cover.remoteUrl != null) return
-        if (bridge == null) return
+        val engine = bridge ?: return
         if (!artworkAttempts.add(track.key)) return
         viewModelScope.launch {
             val art = runCatching {
@@ -1386,8 +1888,8 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             }.getOrNull() ?: return@launch
             val stored = withContext(Dispatchers.IO) {
                 runCatching {
-                    bridge.setTrackArt(track.key, art.localPath, art.remoteUrl)
-                    bridge.updateTrackMetadata(
+                    engine.setTrackArt(track.key, art.localPath, art.remoteUrl)
+                    engine.updateTrackMetadata(
                         track.key,
                         track.artist,
                         track.title,
@@ -1501,16 +2003,33 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         val queue = _state.value.player.queue
         if (index !in queue.indices) return
         ActionLog.log("queue.remove", "index" to index)
-        val removed = queue[index]
+        val playerState = _state.value.player
+        // Comparar por clave fallaba con la misma canción repetida en la cola:
+        // lo que importa es si el índice borrado era el que suena.
+        val active = if (playerState.activeIndex >= 0) {
+            playerState.activeIndex
+        } else {
+            queue.indexOfFirst { it.key == playerState.track?.key }
+        }
         val remaining = queue.toMutableList().apply { removeAt(index) }
+        val activeAfter = when {
+            active < 0 -> -1
+            index < active -> active - 1
+            else -> active
+        }
         _state.update { current ->
             current.copy(
                 player = current.player.copy(
                     queue = remaining,
-                    track = if (current.player.track?.key == removed.key) {
-                        remaining.getOrNull(index)
+                    track = if (index == active) {
+                        remaining.getOrNull(activeAfter.coerceAtLeast(0))
                     } else {
                         current.player.track
+                    },
+                    activeIndex = if (remaining.isEmpty()) {
+                        -1
+                    } else {
+                        activeAfter.coerceIn(0, remaining.lastIndex)
                     },
                 ),
             )
@@ -1602,20 +2121,23 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        val next = repo.playerFor(track)
-        val playable = next.queue.mapNotNull { it.toPlaybackTrack() }
-        if (playable.isEmpty()) return
-        val index = playable.indexOfFirst { it.key == track.key }.coerceAtLeast(0)
-        _state.update {
-            it.copy(
-                player = next.copy(
-                    isPlaying = playing,
-                    positionMs = positionMs,
-                ),
-            )
+        viewModelScope.launch {
+            // `playerFor` lee SQLite: en el main thread congelaba la UI de la sala.
+            val next = withContext(Dispatchers.IO) { repo.playerFor(track) }
+            val playable = next.queue.mapNotNull { it.toPlaybackTrack() }
+            if (playable.isEmpty()) return@launch
+            val index = playable.indexOfFirst { it.key == track.key }.coerceAtLeast(0)
+            _state.update {
+                it.copy(
+                    player = next.copy(
+                        isPlaying = playing,
+                        positionMs = positionMs,
+                    ),
+                )
+            }
+            requestLyrics(track)
+            playback.playQueue(playable, index, positionMs, autoPlay = playing)
         }
-        requestLyrics(track)
-        playback.playQueue(playable, index, positionMs, autoPlay = playing)
     }
 
     /**
@@ -1750,7 +2272,10 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 "playing" to isPlaying,
             )
         }
+        val sameTrack = existing.track?.key == mapped?.key
         return PlayerState(
+            // `positionMs` solo refleja el último evento estructural: la posición
+            // viva viaja por [progress] y no invalida la composición.
             track = mapped,
             isPlaying = isPlaying,
             positionMs = positionMs,
@@ -1762,10 +2287,18 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 else -> RepeatMode.Off
             },
             queue = if (sameQueue) existing.queue else queue.map(::map),
-            lyrics = if (existing.track?.key == mapped?.key) existing.lyrics else emptyList(),
-            lyricsSynced = if (existing.track?.key == mapped?.key) existing.lyricsSynced else false,
-            lyricsSource = if (existing.track?.key == mapped?.key) existing.lyricsSource else null,
-            lyricsLoading = if (existing.track?.key == mapped?.key) existing.lyricsLoading else false,
+            lyrics = if (sameTrack) existing.lyrics else emptyList(),
+            lyricsSynced = if (sameTrack) existing.lyricsSynced else false,
+            lyricsSource = if (sameTrack) existing.lyricsSource else null,
+            lyricsLoading = if (sameTrack) existing.lyricsLoading else false,
+            isBuffering = isBuffering,
+            playbackSpeed = playbackSpeed,
+            skipSilence = skipSilence,
+            // Los ajustes del temporizador y la letra los gobierna el ViewModel.
+            sleepTimerEndMs = existing.sleepTimerEndMs,
+            lyricsOffsetMs = existing.lyricsOffsetMs,
+            error = if (sameTrack) existing.error else null,
+            activeIndex = currentIndex,
         )
     }
 
@@ -1795,6 +2328,16 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 )
             }
         }
+    }
+
+    private companion object {
+        /** Ventana (ms restantes) en la que se pre-resuelve la pista siguiente. */
+        const val PRE_RESOLVE_FROM_MS = 1_000L
+        const val PRE_RESOLVE_TO_MS = 18_000L
+
+        /** Precompiladas: `normalizeName` se llama miles de veces por pantalla. */
+        val DIACRITICS = Regex("\\p{M}+")
+        val NON_ALNUM = Regex("[^a-z0-9]+")
     }
 }
 

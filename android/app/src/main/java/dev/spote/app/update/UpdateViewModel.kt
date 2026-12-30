@@ -86,12 +86,25 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
 
         operation = viewModelScope.launch {
             _state.value = UpdateUiState.Downloading(progress = 0f, latest = release.version)
+            var lastEmissionAt = 0L
+            var lastEmitted = 0f
             try {
                 val apk = manager.download(release) { progress ->
-                    _state.value = UpdateUiState.Downloading(
-                        progress = progress.coerceIn(0f, 1f),
-                        latest = release.version,
-                    )
+                    val clamped = progress.coerceIn(0f, 1f)
+                    val now = System.currentTimeMillis()
+                    // Throttle de recomposiciones: solo se repinta si avanzó
+                    // >= 1 % y pasaron >= 150 ms; el 100 % siempre se pinta.
+                    if (clamped >= 1f ||
+                        (clamped - lastEmitted >= PROGRESS_MIN_STEP &&
+                            now - lastEmissionAt >= PROGRESS_MIN_INTERVAL_MS)
+                    ) {
+                        lastEmitted = clamped
+                        lastEmissionAt = now
+                        _state.value = UpdateUiState.Downloading(
+                            progress = clamped,
+                            latest = release.version,
+                        )
+                    }
                 }
                 downloadedApk = apk
                 _state.value = UpdateUiState.Ready(release.version, apk.absolutePath)
@@ -134,5 +147,10 @@ class UpdateViewModel(application: Application) : AndroidViewModel(application) 
         is UnknownHostException -> "Sin conexión a internet"
         is SocketTimeoutException -> "La conexión tardó demasiado"
         else -> message?.takeIf { it.isNotBlank() } ?: fallback
+    }
+
+    private companion object {
+        const val PROGRESS_MIN_INTERVAL_MS = 150L
+        const val PROGRESS_MIN_STEP = 0.01f
     }
 }

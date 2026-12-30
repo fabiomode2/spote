@@ -1,6 +1,7 @@
 package dev.spote.app.lyrics
 
 import android.content.Context
+import dev.spote.app.data.SpoteHttp
 import dev.spote.app.logging.ActionLog
 import java.io.File
 import java.io.IOException
@@ -14,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl
@@ -93,8 +95,9 @@ class LyricsClient(context: Context) {
     private val memoryCache = ConcurrentHashMap<String, CacheEntry>()
     private val diskLock = Any()
 
+    // Deriva del cliente compartido: reutiliza su pool de conexiones.
     private val httpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+        SpoteHttp.client.newBuilder()
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .callTimeout(25, TimeUnit.SECONDS)
@@ -121,47 +124,7 @@ class LyricsClient(context: Context) {
             // Genius es la fuente autoritativa del texto (como en la TUI).
             // LRCLIB/lrcmux/LyricsPlus solo pueden prestar tiempos si su
             // letra coincide con la de Genius.
-            val bundle = kotlinx.coroutines.coroutineScope {
-                val genius = async {
-                    safe { fetchGenius(title = title, artist = artist) }
-                }
-                val lrclib = async {
-                    safe {
-                        fetchLrclib(
-                            title = title,
-                            artist = artist,
-                            album = album,
-                            durationMs = durationMs,
-                        )
-                    }
-                }
-                val lrcmux = async {
-                    safe {
-                        fetchLrcmux(
-                            title = title,
-                            artist = artist,
-                            album = album,
-                            durationMs = durationMs,
-                        )
-                    }
-                }
-                val plus = async {
-                    safe {
-                        fetchLyricsPlus(
-                            title = title,
-                            artist = artist,
-                            album = album,
-                            durationMs = durationMs,
-                        )
-                    }
-                }
-                LyricsBundle(
-                    genius = genius.await(),
-                    lrclib = lrclib.await(),
-                    lrcmux = lrcmux.await(),
-                    plus = plus.await(),
-                )
-            }
+            val bundle = fetchBundle(title, artist, album, durationMs)
             val timing = listOf(bundle.lrclib, bundle.lrcmux, bundle.plus)
                 .firstOrNull { it?.synced == true }
             val plain = bundle.lrclib?.takeIf { !it.synced }
@@ -196,6 +159,103 @@ class LyricsClient(context: Context) {
         memoryCache[key] = entry
         writeDisk(key, entry)
         doc
+    }
+
+    /**
+     * Lanza los cuatro proveedores en paralelo, cada uno con su propio tope de
+     * [PROVIDER_TIMEOUT_MS]: antes se esperaba al más lento hasta 25 s.
+     *
+     * Los tiempos se recogen en orden de prioridad (lrclib > lrcmux > plus) y,
+     * en cuanto llega un resultado sincronizado, solo se concede
+     * [SYNCED_GRACE_MS] de gracia a Genius (el texto prioritario) antes de
+     * devolver el mejor match y cancelar los proveedores que sigan en vuelo.
+     * Como todos corren en paralelo con su tope individual, esperar al segundo
+     * no suma su timeout completo: el peor caso son ~6 s, no 25 s.
+     */
+    private suspend fun fetchBundle(
+        title: String,
+        artist: String,
+        album: String?,
+        durationMs: Long,
+    ): LyricsBundle = kotlinx.coroutines.coroutineScope {
+        val genius = async {
+            withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
+                safe { fetchGenius(title = title, artist = artist) }
+            }
+        }
+        val lrclib = async {
+            withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
+                safe {
+                    fetchLrclib(
+                        title = title,
+                        artist = artist,
+                        album = album,
+                        durationMs = durationMs,
+                    )
+                }
+            }
+        }
+        val lrcmux = async {
+            withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
+                safe {
+                    fetchLrcmux(
+                        title = title,
+                        artist = artist,
+                        album = album,
+                        durationMs = durationMs,
+                    )
+                }
+            }
+        }
+        val plus = async {
+            withTimeoutOrNull(PROVIDER_TIMEOUT_MS) {
+                safe {
+                    fetchLyricsPlus(
+                        title = title,
+                        artist = artist,
+                        album = album,
+                        durationMs = durationMs,
+                    )
+                }
+            }
+        }
+
+        val lrclibDoc = lrclib.await()
+        var lrcmuxDoc: LyricsDoc? = null
+        var plusDoc: LyricsDoc? = null
+        val earlySynced = if (lrclibDoc?.synced == true) {
+            true
+        } else {
+            lrcmuxDoc = lrcmux.await()
+            if (lrcmuxDoc?.synced == true) {
+                true
+            } else {
+                plusDoc = plus.await()
+                plusDoc?.synced == true
+            }
+        }
+
+        val geniusDoc = if (earlySynced) {
+            // Ya hay tiempos: gracia corta para que llegue el texto
+            // prioritario antes de cerrar la búsqueda.
+            withTimeoutOrNull(SYNCED_GRACE_MS) { genius.await() }
+        } else {
+            genius.await()
+        }
+
+        if (earlySynced) {
+            // No esperamos a los proveedores que siguen en vuelo.
+            genius.cancel()
+            lrcmux.cancel()
+            plus.cancel()
+        }
+
+        LyricsBundle(
+            genius = geniusDoc,
+            lrclib = lrclibDoc,
+            lrcmux = lrcmuxDoc,
+            plus = plusDoc,
+        )
     }
 
     private fun cached(key: String): LyricsDoc? {
@@ -536,14 +596,19 @@ class LyricsClient(context: Context) {
         return LrcParser.parsePlain(cleaned, source = "genius")
     }
 
+    // Compiladas una vez: se ejecutan por cada contenedor de letra de Genius.
+    private val GENIUS_BR_TAG = Regex("(?i)<br\\s*/?>")
+    private val GENIUS_P_END = Regex("(?i)</p>")
+    private val GENIUS_HTML_TAG = Regex("<[^>]+>")
+
     private fun extractGeniusLyrics(page: String): String {
         val document = runCatching { Jsoup.parse(page) }.getOrNull() ?: return ""
         val lines = mutableListOf<String>()
         document.select("div[data-lyrics-container=true]").forEach { container ->
             val html = container.html()
-                .replace(Regex("(?i)<br\\s*/?>"), "\n")
-                .replace(Regex("(?i)</p>"), "\n")
-            val text = Parser.unescapeEntities(html.replace(Regex("<[^>]+>"), ""), false)
+                .replace(GENIUS_BR_TAG, "\n")
+                .replace(GENIUS_P_END, "\n")
+            val text = Parser.unescapeEntities(html.replace(GENIUS_HTML_TAG, ""), false)
             text.lineSequence()
                 .map { it.trim() }
                 .filter { it.isNotEmpty() }
@@ -799,6 +864,12 @@ class LyricsClient(context: Context) {
         private const val CACHE_TTL_MS = 30L * 24L * 60L * 60L * 1000L
         private const val FUTURE_SKEW_MS = 5L * 60L * 1000L
         private const val MAX_FILE_KEY_LENGTH = 100
+
+        /** Tope individual de cada proveedor remoto de letras. */
+        private const val PROVIDER_TIMEOUT_MS = 6_000L
+
+        /** Gracia para el texto prioritario cuando ya llegaron tiempos sincronizados. */
+        private const val SYNCED_GRACE_MS = 1_200L
 
         private val API_BASE = "https://lrclib.net".toHttpUrl()
 

@@ -14,6 +14,8 @@ import java.net.URL
 import java.security.MessageDigest
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 
@@ -93,6 +95,12 @@ class UpdateManager(
 
         try {
             val connection = openFollowingRedirects(release.apkUrl)
+            // Si la corrutina se cancela mientras estamos bloqueados en
+            // read(), disconnect() hace fallar la lectura de inmediato en vez
+            // de esperar al timeout de red.
+            val cancelHandle = currentCoroutineContext()[Job]?.invokeOnCompletion {
+                connection.disconnect()
+            }
             try {
                 val status = connection.responseCode
                 if (status !in 200..299) {
@@ -100,8 +108,30 @@ class UpdateManager(
                 }
 
                 val totalBytes = connection.contentLengthLong.takeIf { it > 0L }
-                onProgress(0f)
+                if (totalBytes != null && totalBytes > MAX_APK_BYTES) {
+                    throw IOException("El APK supera el tamaño máximo permitido (250 MB)")
+                }
                 var downloaded = 0L
+                var lastEmissionAt = 0L
+                var lastEmitted = -1f
+
+                fun reportProgress(fraction: Float, force: Boolean = false) {
+                    val clamped = fraction.coerceIn(0f, 1f)
+                    val now = System.currentTimeMillis()
+                    // Throttle: como mucho una emisión cada 150 ms y solo si el
+                    // progreso avanzó al menos un 1 %; el inicio y el final se
+                    // emiten siempre.
+                    if (force ||
+                        (now - lastEmissionAt >= PROGRESS_MIN_INTERVAL_MS &&
+                            clamped - lastEmitted >= PROGRESS_MIN_STEP)
+                    ) {
+                        lastEmissionAt = now
+                        lastEmitted = clamped
+                        onProgress(clamped)
+                    }
+                }
+
+                reportProgress(0f, force = true)
 
                 connection.inputStream.use { input ->
                     FileOutputStream(partial).use { output ->
@@ -112,12 +142,13 @@ class UpdateManager(
                             if (read < 0) break
                             output.write(buffer, 0, read)
                             downloaded += read
-                            if (totalBytes != null) {
-                                onProgress(
-                                    (downloaded.toDouble() / totalBytes.toDouble())
-                                        .toFloat()
-                                        .coerceIn(0f, 1f),
+                            if (downloaded > MAX_APK_BYTES) {
+                                throw IOException(
+                                    "El APK supera el tamaño máximo permitido (250 MB)",
                                 )
+                            }
+                            if (totalBytes != null) {
+                                reportProgress(downloaded.toFloat() / totalBytes.toFloat())
                             }
                         }
                         output.flush()
@@ -143,9 +174,10 @@ class UpdateManager(
                     partial.delete()
                 }
 
-                onProgress(1f)
+                reportProgress(1f, force = true)
                 target
             } finally {
+                cancelHandle?.dispose()
                 connection.disconnect()
             }
         } catch (t: Throwable) {
@@ -200,6 +232,10 @@ class UpdateManager(
     }
 
     private fun openFollowingRedirects(url: String): HttpURLConnection {
+        // Solo HTTPS: ni la URL inicial ni ningún salto pueden bajar a claro.
+        if (!url.startsWith("https://", ignoreCase = true)) {
+            throw IOException("Solo se descargan APKs por HTTPS: $url")
+        }
         var connection = open(url)
         var hops = 0
         while (hops < MAX_REDIRECTS) {
@@ -207,6 +243,10 @@ class UpdateManager(
             if (status !in 300..399) return connection
             val location = connection.getHeaderField("Location") ?: return connection
             val next = URL(connection.url, location).toString()
+            if (!next.startsWith("https://", ignoreCase = true)) {
+                connection.disconnect()
+                throw IOException("Redirección a URL no HTTPS rechazada: $next")
+            }
             connection.disconnect()
             connection = open(next)
             hops++
@@ -256,5 +296,8 @@ class UpdateManager(
         const val READ_TIMEOUT_MS = 60_000
         const val MAX_REDIRECTS = 5
         const val BUFFER_SIZE = 64 * 1024
+        const val MAX_APK_BYTES = 250L * 1024L * 1024L
+        const val PROGRESS_MIN_INTERVAL_MS = 150L
+        const val PROGRESS_MIN_STEP = 0.01f
     }
 }

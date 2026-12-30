@@ -154,9 +154,12 @@ class RustSpoteRepository(private val bridge: RustBridge) : SpoteRepository {
             }
             .sortedBy { it.title.lowercase() }
 
+    // Compilada una sola vez: slug() se llama por álbum en cada búsqueda.
+    private val SLUG_NON_ALNUM = Regex("[^a-z0-9]+")
+
     private fun slug(value: String): String = value
         .lowercase()
-        .replace(Regex("[^a-z0-9]+"), "-")
+        .replace(SLUG_NON_ALNUM, "-")
         .trim('-')
         .take(48)
         .ifBlank { "x" }

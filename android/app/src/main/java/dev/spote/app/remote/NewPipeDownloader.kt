@@ -8,6 +8,7 @@ package dev.spote.app.remote
  * library dependency. Keep this notice when distributing a binary that links it.
  */
 
+import dev.spote.app.data.SpoteHttp
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.schabi.newpipe.extractor.downloader.Downloader
@@ -77,7 +78,8 @@ class NewPipeDownloader(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
                 "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-        fun defaultClient(): OkHttpClient = OkHttpClient.Builder()
+        /** Deriva del cliente compartido; solo ajusta los timeouts de NewPipe. */
+        fun defaultClient(): OkHttpClient = SpoteHttp.client.newBuilder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)

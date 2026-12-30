@@ -66,9 +66,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -108,8 +111,10 @@ import dev.spote.app.ui.screens.SearchScreen
 import dev.spote.app.ui.screens.SettingsScreen
 import dev.spote.app.ui.theme.LocalSpoteColors
 import dev.spote.app.ui.theme.SpoteThemeMode
+import dev.spote.app.ui.theme.animateSpoteColors
 import dev.spote.app.ui.theme.withCoverPalette
 import dev.spote.app.ui.update.UpdateCard
+import dev.spote.app.update.UpdateViewModel
 
 @Composable
 fun SpoteApp(
@@ -121,7 +126,14 @@ fun SpoteApp(
     val navController = rememberNavController()
     val appViewModel: AppViewModel = viewModel()
     val socialViewModel: SocialViewModel = viewModel()
+    // Fuera del back stack de "settings": salir de Ajustes cancelaba la descarga
+    // del APK porque el ViewModel del destino se destruía con la entrada.
+    val updateViewModel: UpdateViewModel = viewModel()
     val state by appViewModel.state.collectAsStateWithLifecycle()
+    // Se recoge el `State` pero NO se lee aquí: lo leen el mini player (en su
+    // `drawBehind`) y la barra de seek (en su composición), así el tick de
+    // progreso a 5 Hz no recompone esta pantalla.
+    val progressState = appViewModel.progress.collectAsStateWithLifecycle()
     val socialState by socialViewModel.state.collectAsStateWithLifecycle()
     val socialNotice by socialViewModel.notices.collectAsStateWithLifecycle()
     val pendingSetup by socialViewModel.pendingSetup.collectAsStateWithLifecycle()
@@ -145,9 +157,11 @@ fun SpoteApp(
             },
         )
     }
-    val presenceAvatars = socialState.presences.mapNotNull { presence ->
-        presence.user.avatar?.takeIf { it.isNotBlank() }?.let { presence.user.name to it }
-    }.toMap()
+    val presenceAvatars = remember(socialState.presences) {
+        socialState.presences.mapNotNull { presence ->
+            presence.user.avatar?.takeIf { it.isNotBlank() }?.let { presence.user.name to it }
+        }.toMap()
+    }
     val homeState = remember(state.home, socialState.rooms, presenceAvatars) {
         state.home.copy(
             rooms = socialState.rooms.map { room ->
@@ -198,10 +212,12 @@ fun SpoteApp(
         }
     }
     val palette = rememberCoverPalette(activeCover)
-    val colors = palette?.let { baseColors.withCoverPalette(it) } ?: baseColors
+    // Transición suave entre la paleta base y la de la portada: sin esto el
+    // cambio de tema por pista era un salto seco en toda la app.
+    val colors = animateSpoteColors(palette?.let { baseColors.withCoverPalette(it) } ?: baseColors)
     val context = LocalContext.current
     val appScope = rememberCoroutineScope()
-    ProfileStore.init(context)
+    // `ProfileStore.init` ya se hace en AppViewModel sobre Dispatchers.IO.
     val profileName by ProfileStore.name.collectAsStateWithLifecycle()
     val avatarPath by ProfileStore.avatar.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -245,7 +261,7 @@ fun SpoteApp(
         }
     }
 
-    val immersiveRoutes = setOf("now", "queue", "lyrics", "settings")
+    val immersiveRoutes = setOf("now", "queue", "settings")
     val fullScreen = route in immersiveRoutes || route.startsWith("room/")
     val showBottom = !fullScreen
     val showMini = state.player.track != null && !fullScreen
@@ -332,6 +348,10 @@ fun SpoteApp(
                             },
                             onTogglePlay = appViewModel::togglePlay,
                             onNext = appViewModel::next,
+                            onPrevious = appViewModel::previous,
+                            // El lambda se evalúa dentro de la composición del
+                            // mini player: esta pantalla no se suscribe al 5 Hz.
+                            progressProvider = { progressState.value.fraction },
                         )
                     }
                     if (showBottom) {
@@ -353,6 +373,10 @@ fun SpoteApp(
                 HomeScreen(
                     state = homeState,
                     onPlayTrack = { appViewModel.play(it) },
+                    onMore = { openTrackMenu(it) },
+                    isOffline = state.isOffline,
+                    playingTrackKey = state.player.track?.key,
+                    isPlaying = state.player.isPlaying,
                     onOpenAlbum = { appViewModel.cacheAlbum(it); navController.navigate(albumRoute(it)) },
                     onOpenPlaylist = { navController.navigate("playlist/${Uri.encode(it.id)}") },
                     onOpenRoom = { room ->
@@ -360,6 +384,7 @@ fun SpoteApp(
                         navController.navigate("room/${room.id}")
                     },
                     onOpenSettings = { navController.navigate("settings") },
+                    onOpenDownloads = { navController.navigate("downloads") },
                     onImport = { importLauncher.launch(arrayOf("audio/*")) },
                     userName = socialState.userName.ifBlank { profileName },
                     avatarUri = avatarPath,
@@ -385,6 +410,9 @@ fun SpoteApp(
                     userName = socialState.userName.ifBlank { profileName },
                     avatarUri = avatarPath,
                     onOpenSettings = { navController.navigate("settings") },
+                    isOffline = state.isOffline,
+                    playingTrackKey = state.player.track?.key,
+                    isPlaying = state.player.isPlaying,
                 )
             }
             composable("library") {
@@ -408,6 +436,9 @@ fun SpoteApp(
                     userName = socialState.userName.ifBlank { profileName },
                     avatarUri = avatarPath,
                     onOpenSettings = { navController.navigate("settings") },
+                    isOffline = state.isOffline,
+                    playingTrackKey = state.player.track?.key,
+                    isPlaying = state.player.isPlaying,
                 )
             }
             composable(
@@ -454,6 +485,8 @@ fun SpoteApp(
                             },
                             isFavorite = album.tracks.isNotEmpty() &&
                                 album.tracks.all { it.favorite },
+                            playingTrackKey = state.player.track?.key,
+                            isPlaying = state.player.isPlaying,
                         )
                     }
                     loading || error == null -> {
@@ -542,6 +575,9 @@ fun SpoteApp(
                             },
                             onMore = { openTrackMenu(it) },
                             onRetry = { appViewModel.loadArtist(artistName, provider, providerId) },
+                            onShuffle = { appViewModel.playTracks(tracks, shuffle = true) },
+                            playingTrackKey = state.player.track?.key,
+                            isPlaying = state.player.isPlaying,
                         )
                     }
                     loading || error == null -> {
@@ -586,6 +622,11 @@ fun SpoteApp(
                             appViewModel.deletePlaylist(playlist.id)
                             navController.popBackStack()
                         },
+                        onShuffle = {
+                            appViewModel.playTracks(playlist.tracks, shuffle = true)
+                        },
+                        playingTrackKey = state.player.track?.key,
+                        isPlaying = state.player.isPlaying,
                     )
                 }
             }
@@ -655,17 +696,29 @@ fun SpoteApp(
                 }
             }
             composable("downloads") {
+                val downloaded = remember(state.library.tracks) {
+                    state.library.tracks.filter { it.downloaded }
+                }
+                val downloads = remember(state.downloads) { state.downloads.values.toList() }
                 DownloadsScreen(
-                    downloaded = state.library.tracks.filter { it.downloaded },
+                    downloaded = downloaded,
                     onBack = { navController.popBackStack() },
                     onPlayTrack = { appViewModel.play(it) },
                     onMore = { openTrackMenu(it) },
-                    downloads = state.downloads.values.toList(),
+                    downloads = downloads,
                     onCancelDownload = appViewModel::cancelDownload,
                     onDismissDownload = appViewModel::dismissDownload,
+                    storageLabel = state.library.storageLabel,
+                    onRetryDownload = appViewModel::retryDownload,
+                    playingTrackKey = state.player.track?.key,
+                    isPlaying = state.player.isPlaying,
                 )
             }
             composable("settings") {
+                // Se observa aquí, no en la raíz: el tamaño de caché cambia poco y
+                // no debe arrastrar a toda la app a recomponer.
+                val cacheSize by appViewModel.cacheSizeBytes.collectAsStateWithLifecycle()
+                LaunchedEffect(Unit) { appViewModel.refreshCacheSize() }
                 SettingsScreen(
                     onBack = { navController.popBackStack() },
                     onOpenDownloads = { navController.navigate("downloads") },
@@ -703,9 +756,31 @@ fun SpoteApp(
                     socialStorageEncrypted = socialState.storageEncrypted,
                     onSocialLogin = socialViewModel::login,
                     onSocialLogout = socialViewModel::logout,
+                    cacheSizeBytes = cacheSize,
+                    onClearCache = { appViewModel.clearAppCache() },
+                    playbackSpeed = state.player.playbackSpeed,
+                    onSpeedChange = appViewModel::setPlaybackSpeed,
+                    skipSilence = state.player.skipSilence,
+                    onSkipSilenceChange = appViewModel::setSkipSilence,
+                    onExportLog = {
+                        appScope.launch {
+                            ActionLog.flush()
+                            val intent = withContext(Dispatchers.IO) {
+                                ActionLog.log("log.share")
+                                ActionLog.shareIntent()
+                            }
+                            if (intent != null) {
+                                val chooser = Intent.createChooser(
+                                    intent,
+                                    "Enviar registro",
+                                ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                runCatching { context.startActivity(chooser) }
+                            }
+                        }
+                    },
                     updateContent = {
                         UpdateCard(
-                            viewModel = viewModel(),
+                            viewModel = updateViewModel,
                             modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp),
                         )
                     },
@@ -720,6 +795,7 @@ fun SpoteApp(
             ) {
                 NowPlayingScreen(
                     player = state.player,
+                    progressProvider = { progressState.value },
                     onClose = {
                         if (!navController.popBackStack()) {
                             navController.navigate("home") { launchSingleTop = true }
@@ -735,17 +811,11 @@ fun SpoteApp(
                     onDownload = { state.player.track?.let { appViewModel.toggleDownload(it.key) } },
                     onQueue = { navController.navigate("queue") },
                     onRetryLyrics = appViewModel::retryLyrics,
+                    onSpeedChange = appViewModel::setPlaybackSpeed,
+                    onSkipSilenceChange = appViewModel::setSkipSilence,
+                    onSleepTimerSelect = appViewModel::setSleepTimer,
+                    onLyricsOffsetChange = appViewModel::setLyricsOffset,
                 )
-            }
-            // Compatibilidad con back stacks antiguos que abrían la letra aparte.
-            composable("lyrics") {
-                androidx.compose.runtime.LaunchedEffect(Unit) {
-                    navController.navigate("now") {
-                        popUpTo("lyrics") { inclusive = true }
-                        launchSingleTop = true
-                    }
-                }
-                androidx.compose.foundation.layout.Box(Modifier)
             }
             composable(
                 route = "queue",
@@ -760,6 +830,10 @@ fun SpoteApp(
                         navController.popBackStack("now", inclusive = false)
                     },
                     onMore = { track, index -> openTrackMenu(track, queueIndex = index) },
+                    onMoveItem = appViewModel::moveQueueItem,
+                    onRemoveItem = appViewModel::removeQueueItem,
+                    onClearQueue = appViewModel::clearQueue,
+                    onToggleShuffle = appViewModel::toggleShuffle,
                 )
             }
         }
@@ -884,11 +958,14 @@ fun SpoteApp(
     }
 }
 
+private val MATCH_DIACRITICS = Regex("\\p{M}+")
+private val MATCH_NON_ALNUM = Regex("[^a-z0-9]+")
+
 private fun normalizeForMatch(value: String): String =
     java.text.Normalizer.normalize(value, java.text.Normalizer.Form.NFD)
-        .replace(Regex("\\p{M}+"), "")
+        .replace(MATCH_DIACRITICS, "")
         .lowercase(java.util.Locale.ROOT)
-        .replace(Regex("[^a-z0-9]+"), " ")
+        .replace(MATCH_NON_ALNUM, " ")
         .trim()
 
 @Composable

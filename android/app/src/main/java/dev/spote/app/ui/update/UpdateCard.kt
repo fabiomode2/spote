@@ -1,18 +1,15 @@
 package dev.spote.app.ui.update
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -20,21 +17,16 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SystemUpdate
-import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -42,6 +34,10 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import dev.spote.app.BuildConfig
 import dev.spote.app.update.UpdateUiState
 import dev.spote.app.update.UpdateViewModel
+import dev.spote.app.ui.components.AccentPill
+import dev.spote.app.ui.components.SubtlePill
+import dev.spote.app.ui.components.ThinProgress
+import dev.spote.app.ui.theme.LocalSpoteColors
 import kotlin.math.roundToInt
 
 /**
@@ -72,73 +68,80 @@ internal fun UpdateCardContent(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val colors = LocalSpoteColors.current
     val currentVersion = when (state) {
         is UpdateUiState.UpToDate -> state.current
         is UpdateUiState.Available -> state.current
         else -> BuildConfig.VERSION_NAME
     }
 
-    Card(
+    Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            contentColor = MaterialTheme.colorScheme.onSurface,
-        ),
-        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+        color = colors.surface,
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, colors.hairline),
+        shadowElevation = 8.dp,
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 Box(
                     modifier = Modifier
                         .size(36.dp)
-                        .background(
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                            shape = CircleShape,
-                        ),
+                        .clip(CircleShape)
+                        .background(colors.accent.copy(alpha = 0.14f)),
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.SystemUpdate,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp),
+                        tint = colors.accent,
+                        modifier = Modifier.size(19.dp),
                     )
                 }
-
-                Spacer(Modifier.width(12.dp))
-
-                Column(modifier = Modifier.weight(1f)) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(1.dp),
+                ) {
                     Text(
                         text = "Actualizaciones",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold,
+                        style = MaterialTheme.typography.titleSmall.copy(
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                        color = colors.onBackground,
                     )
                     Text(
                         text = "Versión actual $currentVersion",
                         style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
-
                 when (state) {
                     is UpdateUiState.Checking -> CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
+                        modifier = Modifier.size(16.dp),
                         strokeWidth = 2.dp,
+                        color = colors.accent,
                     )
 
                     is UpdateUiState.UpToDate -> Icon(
                         imageVector = Icons.Rounded.CheckCircle,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp),
+                        tint = colors.accent,
+                        modifier = Modifier.size(19.dp),
                     )
+
+                    is UpdateUiState.Available -> VersionBadge(state.latest)
 
                     else -> Unit
                 }
             }
-
-            Spacer(Modifier.height(12.dp))
 
             when (state) {
                 UpdateUiState.Idle -> IdleContent(onCheck)
@@ -155,13 +158,13 @@ internal fun UpdateCardContent(
 
 @Composable
 private fun IdleContent(onCheck: () -> Unit) {
+    val colors = LocalSpoteColors.current
     Text(
         text = "Comprueba si hay una versión nueva publicada.",
         style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        color = colors.onSurfaceVariant,
     )
-    Spacer(Modifier.height(10.dp))
-    UpdateActionButton(text = "Buscar", icon = Icons.Rounded.Refresh, onClick = onCheck)
+    AccentPill(text = "Buscar", icon = Icons.Rounded.Refresh, onClick = onCheck)
 }
 
 @Composable
@@ -169,20 +172,19 @@ private fun CheckingContent() {
     Text(
         text = "Buscando actualizaciones…",
         style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        color = LocalSpoteColors.current.onSurfaceVariant,
     )
 }
 
 @Composable
 private fun UpToDateContent(onCheck: () -> Unit) {
+    val colors = LocalSpoteColors.current
     Text(
         text = "Estás al día",
-        style = MaterialTheme.typography.bodyMedium,
-        fontWeight = FontWeight.Medium,
-        color = MaterialTheme.colorScheme.primary,
+        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+        color = colors.accent,
     )
-    Spacer(Modifier.height(10.dp))
-    UpdateActionButton(text = "Buscar", icon = Icons.Rounded.Refresh, onClick = onCheck)
+    SubtlePill(text = "Buscar de nuevo", icon = Icons.Rounded.Refresh, onClick = onCheck)
 }
 
 @Composable
@@ -191,39 +193,22 @@ private fun AvailableContent(
     onDownload: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    Row(verticalAlignment = Alignment.CenterVertically) {
-        Text(
-            text = "Nueva versión",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Spacer(Modifier.width(8.dp))
-        VersionBadge(state.latest)
-    }
-
+    val colors = LocalSpoteColors.current
     if (state.notes.isNotBlank()) {
-        Spacer(Modifier.height(8.dp))
         Text(
             text = state.notes.trim(),
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            color = colors.onSurfaceVariant,
             maxLines = 3,
             overflow = TextOverflow.Ellipsis,
         )
     }
-
-    Spacer(Modifier.height(12.dp))
     Row(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        UpdateActionButton(text = "Descargar", icon = Icons.Rounded.Download, onClick = onDownload)
-        TextButton(
-            onClick = onDismiss,
-            contentPadding = PaddingValues(horizontal = 8.dp),
-        ) {
-            Text(text = "Ahora no", style = MaterialTheme.typography.labelLarge)
-        }
+        AccentPill(text = "Descargar", icon = Icons.Rounded.Download, onClick = onDownload)
+        SubtlePill(text = "Ahora no", onClick = onDismiss)
     }
 }
 
@@ -232,33 +217,29 @@ private fun DownloadingContent(
     state: UpdateUiState.Downloading,
     onDismiss: () -> Unit,
 ) {
+    val colors = LocalSpoteColors.current
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(
             text = "Descargando ${state.latest}…",
             style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            color = colors.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
         Text(
             text = "${(state.progress * 100).roundToInt()}%",
             style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.primary,
+            color = colors.accent,
         )
     }
-    Spacer(Modifier.height(8.dp))
-    LinearProgressIndicator(
-        progress = { state.progress.coerceIn(0f, 1f) },
+    ThinProgress(
+        fraction = state.progress.coerceIn(0f, 1f),
         modifier = Modifier
             .fillMaxWidth()
             .height(4.dp),
     )
-    Spacer(Modifier.height(4.dp))
-    TextButton(
-        onClick = onDismiss,
-        contentPadding = PaddingValues(horizontal = 0.dp, vertical = 4.dp),
-    ) {
-        Text(text = "Cancelar", style = MaterialTheme.typography.labelMedium)
-    }
+    SubtlePill(text = "Cancelar", onClick = onDismiss)
 }
 
 @Composable
@@ -267,12 +248,12 @@ private fun ReadyContent(
     onInstall: () -> Unit,
 ) {
     Text(
-        text = "La versión ${state.latest} está descargada. El sistema pedirá confirmación para instalarla.",
+        text = "La versión ${state.latest} está descargada. El sistema pedirá confirmación " +
+            "para instalarla.",
         style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        color = LocalSpoteColors.current.onSurfaceVariant,
     )
-    Spacer(Modifier.height(12.dp))
-    UpdateActionButton(
+    AccentPill(
         text = "Instalar",
         icon = Icons.Rounded.SystemUpdate,
         onClick = onInstall,
@@ -284,50 +265,28 @@ private fun ErrorContent(
     state: UpdateUiState.Error,
     onCheck: () -> Unit,
 ) {
+    val colors = LocalSpoteColors.current
     Text(
         text = state.message,
         style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.error,
+        color = colors.danger,
     )
-    Spacer(Modifier.height(10.dp))
-    UpdateActionButton(text = "Buscar", icon = Icons.Rounded.Refresh, onClick = onCheck)
+    AccentPill(text = "Reintentar", icon = Icons.Rounded.Refresh, onClick = onCheck)
 }
 
 @Composable
 private fun VersionBadge(version: String) {
+    val colors = LocalSpoteColors.current
     Surface(
-        color = MaterialTheme.colorScheme.primaryContainer,
-        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-        shape = RoundedCornerShape(6.dp),
+        color = colors.accent.copy(alpha = 0.16f),
+        contentColor = colors.accent,
+        shape = RoundedCornerShape(50),
     ) {
         Text(
             text = version,
-            style = MaterialTheme.typography.labelSmall,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
         )
-    }
-}
-
-@Composable
-private fun UpdateActionButton(
-    text: String,
-    icon: ImageVector,
-    onClick: () -> Unit,
-    enabled: Boolean = true,
-) {
-    Button(
-        onClick = onClick,
-        enabled = enabled,
-        modifier = Modifier.heightIn(min = 40.dp),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            modifier = Modifier.size(18.dp),
-        )
-        Spacer(Modifier.width(6.dp))
-        Text(text = text, style = MaterialTheme.typography.labelLarge)
     }
 }

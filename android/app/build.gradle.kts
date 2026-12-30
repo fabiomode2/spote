@@ -120,6 +120,12 @@ dependencies {
     implementation(libs.media3.exoplayer)
     implementation(libs.media3.exoplayer.hls)
     implementation(libs.media3.session)
+    // DefaultHttpDataSource/CacheDataSource/SimpleCache (datasource) y
+    // StandaloneDatabaseProvider (database) se usan directamente en el servicio
+    // de reproducción; se declaran explícitos en vez de depender de que lleguen
+    // por transitividad.
+    implementation("androidx.media3:media3-datasource:${libs.versions.media3.get()}")
+    implementation("androidx.media3:media3-database:${libs.versions.media3.get()}")
 
     implementation(libs.coil.compose)
     implementation(libs.coil.network.okhttp)
@@ -130,7 +136,6 @@ dependencies {
     implementation(libs.security.crypto)
     implementation(libs.newpipe)
     implementation(libs.zxing.core)
-    implementation(libs.zxing.android.embedded)
     implementation(libs.androidx.camera.camera2)
     implementation(libs.androidx.camera.lifecycle)
     implementation(libs.androidx.camera.view)

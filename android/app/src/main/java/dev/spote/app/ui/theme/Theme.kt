@@ -18,29 +18,29 @@ private val MidnightTypography = Typography(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Bold,
         fontSize = 34.sp,
-        lineHeight = 40.sp,
-        letterSpacing = (-0.9).sp,
+        lineHeight = 39.sp,
+        letterSpacing = (-1.15).sp,
     ),
     displayMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Bold,
         fontSize = 30.sp,
-        lineHeight = 36.sp,
-        letterSpacing = (-0.7).sp,
+        lineHeight = 35.sp,
+        letterSpacing = (-0.9).sp,
     ),
     headlineLarge = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Bold,
         fontSize = 28.sp,
-        lineHeight = 34.sp,
-        letterSpacing = (-0.6).sp,
+        lineHeight = 33.sp,
+        letterSpacing = (-0.75).sp,
     ),
     headlineMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
         fontWeight = FontWeight.Bold,
         fontSize = 24.sp,
-        lineHeight = 30.sp,
-        letterSpacing = (-0.4).sp,
+        lineHeight = 29.sp,
+        letterSpacing = (-0.5).sp,
     ),
     headlineSmall = TextStyle(
         fontFamily = FontFamily.SansSerif,
@@ -85,6 +85,7 @@ private val MidnightTypography = Typography(
         fontWeight = FontWeight.Normal,
         fontSize = 12.sp,
         lineHeight = 17.sp,
+        fontFeatureSettings = "tnum",
     ),
     labelLarge = TextStyle(
         fontFamily = FontFamily.SansSerif,
@@ -92,6 +93,7 @@ private val MidnightTypography = Typography(
         fontSize = 13.sp,
         lineHeight = 17.sp,
         letterSpacing = 0.1.sp,
+        fontFeatureSettings = "tnum",
     ),
     labelMedium = TextStyle(
         fontFamily = FontFamily.SansSerif,
@@ -99,6 +101,7 @@ private val MidnightTypography = Typography(
         fontSize = 11.sp,
         lineHeight = 15.sp,
         letterSpacing = 0.3.sp,
+        fontFeatureSettings = "tnum",
     ),
     labelSmall = TextStyle(
         fontFamily = FontFamily.SansSerif,
@@ -106,6 +109,7 @@ private val MidnightTypography = Typography(
         fontSize = 10.sp,
         lineHeight = 14.sp,
         letterSpacing = 0.4.sp,
+        fontFeatureSettings = "tnum",
     ),
 )
 

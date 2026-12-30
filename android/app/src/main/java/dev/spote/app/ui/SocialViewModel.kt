@@ -19,12 +19,14 @@ import dev.spote.app.setup.SetupLink
 import dev.spote.app.setup.SetupLinkBus
 import dev.spote.app.social.SpoteSocialClient
 import dev.spote.app.social.TrackRef
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class SocialUiState(
     val loggedIn: Boolean = false,
@@ -62,21 +64,23 @@ data class SocialUiState(
 
 class SocialViewModel(application: Application) : AndroidViewModel(application) {
 
-    private val config = SocialConfig(application)
-    private val client = SpoteSocialClient(config, deviceName = Build.MODEL)
-    private var eventsJob: Job? = null
+    /**
+     * [SocialConfig] abre `EncryptedSharedPreferences` (Keystore): entre 100 y
+     * 400 ms de bloqueo. Se construye de forma perezosa y la primera lectura
+     * ocurre en [Dispatchers.IO], nunca en el arranque de la UI.
+     */
+    private val configDelegate = lazy { SocialConfig(getApplication<Application>()) }
+    private val config: SocialConfig by configDelegate
 
-    private val _state = MutableStateFlow(
-        SocialUiState(
-            loggedIn = config.isLoggedIn,
-            userName = config.displayName,
-            serverUrl = config.serverUrl,
-            clientKey = config.clientKey,
-            invite = config.invite,
-            storageEncrypted = config.storageIsEncrypted,
-            connecting = config.isLoggedIn,
-        ),
-    )
+    private val clientDelegate = lazy {
+        SpoteSocialClient(config, deviceName = Build.MODEL)
+    }
+    private val client: SpoteSocialClient by clientDelegate
+
+    private var eventsJob: Job? = null
+    private var roomsJob: Job? = null
+
+    private val _state = MutableStateFlow(SocialUiState())
     val state: StateFlow<SocialUiState> = _state.asStateFlow()
 
     private val _notices = MutableStateFlow<String?>(null)
@@ -92,7 +96,6 @@ class SocialViewModel(application: Application) : AndroidViewModel(application) 
     val pendingSetup: StateFlow<SetupLink?> = _pendingSetup.asStateFlow()
 
     init {
-        ProfileStore.init(application)
         viewModelScope.launch {
             SetupLinkBus.current.collect { link ->
                 if (link == null) return@collect
@@ -100,10 +103,31 @@ class SocialViewModel(application: Application) : AndroidViewModel(application) 
                 SetupLinkBus.clear()
             }
         }
-        if (config.isLoggedIn) {
-            connect()
-            refreshRoomsFromRest()
+        // Keystore + preferencias cifradas + primer GET de salas, fuera del main.
+        viewModelScope.launch(Dispatchers.IO) { primeSession() }
+    }
+
+    /**
+     * Carga la sesión guardada. Un solo `GET /api/v1/rooms` en el arranque: el
+     * `Connected` del websocket ya pide su propia lista al servidor.
+     */
+    private suspend fun primeSession() {
+        val loaded = runCatching { config }.getOrNull() ?: return
+        ProfileStore.init(getApplication<Application>())
+        _state.update {
+            it.copy(
+                loggedIn = loaded.isLoggedIn,
+                userName = loaded.displayName,
+                serverUrl = loaded.serverUrl,
+                clientKey = loaded.clientKey,
+                invite = loaded.invite,
+                storageEncrypted = loaded.storageIsEncrypted,
+                connecting = loaded.isLoggedIn,
+            )
         }
+        if (!loaded.isLoggedIn) return
+        connect()
+        refreshRoomsFromRest()
     }
 
     /** El usuario aceptó el enlace pendiente: se aplica y se entra. */
@@ -120,6 +144,14 @@ class SocialViewModel(application: Application) : AndroidViewModel(application) 
 
     /** Aplica un enlace `spote://setup` ya confirmado por el usuario. */
     private fun applySetupLink(link: SetupLink) {
+        // http:// plano solo vale en hosts locales: el servidor rechazaría el
+        // handshake y el usuario vería un "no conecta" sin explicación.
+        SetupLink.cleartextErrorMessage(link.serverUrl)?.let { message ->
+            ActionLog.log("setup.link.rejected", "server" to link.serverUrl, "reason" to message)
+            _state.update { it.copy(error = message) }
+            _notices.value = message
+            return
+        }
         ActionLog.log("setup.link", "server" to link.serverUrl, "name" to link.name)
         eventsJob?.cancel()
         eventsJob = null
@@ -146,12 +178,19 @@ class SocialViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         eventsJob?.cancel()
-        client.disconnect()
+        roomsJob?.cancel()
+        if (clientDelegate.isInitialized()) client.disconnect()
         super.onCleared()
     }
 
     fun login(serverUrl: String, clientKey: String, name: String, invite: String) {
         if (_state.value.busy) return
+        SetupLink.cleartextErrorMessage(serverUrl)?.let { message ->
+            ActionLog.log("social.login.rejected", "server" to serverUrl, "reason" to message)
+            _state.update { it.copy(busy = false, error = message) }
+            _notices.value = message
+            return
+        }
         viewModelScope.launch {
             _state.update { it.copy(busy = true, error = null) }
             val result = client.login(serverUrl, clientKey, name, invite)
@@ -192,8 +231,12 @@ class SocialViewModel(application: Application) : AndroidViewModel(application) 
         viewModelScope.launch {
             eventsJob?.cancel()
             eventsJob = null
-            client.disconnect()
-            client.logout()
+            if (clientDelegate.isInitialized()) {
+                client.disconnect()
+                client.logout()
+            } else {
+                withContext(Dispatchers.IO) { runCatching { client.logout() } }
+            }
             _state.value = SocialUiState(
                 storageEncrypted = config.storageIsEncrypted,
                 serverUrl = config.serverUrl,
@@ -209,8 +252,11 @@ class SocialViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun refreshRoomsFromRest() {
-        if (!config.isLoggedIn) return
-        viewModelScope.launch {
+        // Una sola petición en vuelo: el arranque lanzaba tres GET seguidos
+        // (init + Connected del socket + login).
+        if (roomsJob?.isActive == true) return
+        roomsJob = viewModelScope.launch {
+            if (!config.isLoggedIn) return@launch
             client.listRooms().onSuccess { rooms ->
                 _state.update { it.copy(rooms = rooms, error = null) }
             }.onFailure { error ->
@@ -267,7 +313,11 @@ class SocialViewModel(application: Application) : AndroidViewModel(application) 
         _notices.value = null
     }
 
-    fun serverNowMs(): Long = client.serverNowMs()
+    fun serverNowMs(): Long = if (clientDelegate.isInitialized()) {
+        client.serverNowMs()
+    } else {
+        System.currentTimeMillis()
+    }
 
     fun updateAvatar(dataUrl: String?) {
         if (!config.isLoggedIn) return

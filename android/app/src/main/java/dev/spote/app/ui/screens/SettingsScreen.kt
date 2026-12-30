@@ -2,33 +2,33 @@ package dev.spote.app.ui.screens
 
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.StatFs
-import android.text.format.Formatter
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.DeleteSweep
@@ -38,10 +38,13 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Storage
+import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -49,6 +52,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -56,14 +60,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import dev.spote.app.BuildConfig
 import dev.spote.app.logging.ActionLog
 import dev.spote.app.setup.QrCodeImage
@@ -72,11 +77,18 @@ import dev.spote.app.setup.SetupLinkBus
 import dev.spote.app.setup.rememberQrScanner
 import dev.spote.app.ui.components.AppBackground
 import dev.spote.app.ui.components.Avatar
-import dev.spote.app.ui.components.SettingsRow
+import dev.spote.app.ui.components.Hairline
+import dev.spote.app.ui.components.SpoteChip
 import dev.spote.app.ui.components.TopBar
 import dev.spote.app.ui.theme.LocalSpoteColors
 import dev.spote.app.ui.theme.SpoteThemeMode
 import dev.spote.app.ui.theme.SpoteUiStyle
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.math.abs
+
+private val SpeedOptions = listOf(0.75f, 1f, 1.25f, 1.5f, 2f)
 
 @Composable
 fun SettingsScreen(
@@ -107,10 +119,18 @@ fun SettingsScreen(
     onSocialLogin: (url: String, key: String, name: String, invite: String) -> Unit = { _, _, _, _ -> },
     onSocialLogout: () -> Unit = {},
     modifier: Modifier = Modifier,
+    cacheSizeBytes: Long? = null,
+    onClearCache: (() -> Unit)? = null,
+    playbackSpeed: Float = 1f,
+    onSpeedChange: (Float) -> Unit = {},
+    skipSilence: Boolean = false,
+    onSkipSilenceChange: (Boolean) -> Unit = {},
+    onExportLog: (() -> Unit)? = null,
 ) {
     val colors = LocalSpoteColors.current
     val uriHandler = LocalUriHandler.current
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var showThemePicker by remember { mutableStateOf(false) }
     var showStylePicker by remember { mutableStateOf(false) }
     var showSocialDialog by remember { mutableStateOf(false) }
@@ -118,6 +138,7 @@ fun SettingsScreen(
     var showDedupeDialog by remember { mutableStateOf(false) }
     var draftName by remember { mutableStateOf(profileName) }
     var qrLink by remember { mutableStateOf<SetupLink?>(null) }
+    var measuredCache by remember { mutableLongStateOf(0L) }
     val scanQr = rememberQrScanner(
         onResult = { raw ->
             if (!SetupLinkBus.publish(raw)) {
@@ -142,272 +163,345 @@ fun SettingsScreen(
     val avatarLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent(),
     ) { uri -> uri?.let(onAvatarSelected) }
-    // El tamaño se mide en IO: recorrer el árbol de caché (incluida la de Coil)
-    // en composición bloqueaba el hilo principal cientos de ms.
-    val scope = rememberCoroutineScope()
-    var cacheSize by remember { mutableLongStateOf(0L) }
-    LaunchedEffect(Unit) {
-        cacheSize = withContext(Dispatchers.IO) { dirSize(context.cacheDir) }
+
+    // Medir el árbol de caché y el espacio libre es IO: nunca en composición.
+    LaunchedEffect(cacheSizeBytes) {
+        if (cacheSizeBytes == null) {
+            measuredCache = withContext(Dispatchers.IO) { dirSize(context.cacheDir) }
+        }
     }
-    val freeSpace = remember {
-        runCatching { StatFs(context.filesDir.path).availableBytes }.getOrDefault(0L)
+    val freeSpace by produceState(initialValue = 0L) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { StatFs(context.filesDir.path).availableBytes }.getOrDefault(0L)
+        }
     }
+    val cacheLabel = formatBytes(cacheSizeBytes ?: measuredCache)
 
     AppBackground {
         LazyColumn(
             modifier = modifier.fillMaxSize(),
             contentPadding = PaddingValues(bottom = 32.dp),
         ) {
-            item(key = "topbar") {
+            item(key = "topbar", contentType = "bar") {
                 TopBar(title = "Ajustes", onBack = onBack)
             }
-            item(key = "profile") {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(14.dp),
-                ) {
-                    Avatar(
-                        name = socialUser.ifBlank { profileName.ifBlank { "Tú" } },
-                        size = 56.dp,
-                        imageUri = avatarPath,
-                        modifier = Modifier.clip(RoundedCornerShape(50)).clickable {
-                            draftName = profileName
-                            showProfileDialog = true
-                        },
-                    )
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = socialUser.ifBlank { profileName.ifBlank { "Tú" } },
-                            style = MaterialTheme.typography.titleLarge,
-                            color = MaterialTheme.colorScheme.onBackground,
+
+            item(key = "profile", contentType = "card") {
+                SettingsCard(modifier = Modifier.padding(vertical = 6.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                draftName = profileName
+                                showProfileDialog = true
+                            }
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Avatar(
+                            name = socialUser.ifBlank { profileName.ifBlank { "Tú" } },
+                            size = 54.dp,
+                            imageUri = avatarPath,
                         )
-                        Text(
-                            text = if (socialLoggedIn) {
-                                if (socialConnecting) "Sala social · conectando…" else "Sala social · en línea"
-                            } else {
-                                "Sesión local · sin servidor"
-                            },
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text(
+                                text = socialUser.ifBlank { profileName.ifBlank { "Tú" } },
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            StatusPill(
+                                text = when {
+                                    socialLoggedIn && socialConnecting -> "Conectando…"
+                                    socialLoggedIn -> "Sala social"
+                                    else -> "Sesión local"
+                                },
+                                tint = if (socialLoggedIn) colors.accent else colors.onSurfaceVariant,
+                                live = socialLoggedIn && !socialConnecting,
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Rounded.ChevronRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
                         )
                     }
-                    Text(
-                        text = "Local",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                 }
             }
 
-            item(key = "appearance-title") { SettingsGroup("APARIENCIA") }
-            item(key = "theme") {
-                SettingsRow(
-                    title = "Tema",
-                    subtitle = themeMode.subtitle,
-                    icon = Icons.Rounded.Palette,
-                    onClick = { showThemePicker = true },
-                    trailing = {
-                        Text(
-                            text = themeMode.label,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = colors.accent,
-                        )
-                    },
-                )
+            item(key = "appearance-group", contentType = "label") {
+                SettingsGroup("Apariencia")
             }
-            item(key = "ui-style") {
-                SettingsRow(
-                    title = "Estilo TUI",
-                    subtitle = uiStyle.subtitle,
-                    icon = Icons.Rounded.Code,
-                    onClick = { showStylePicker = true },
-                    trailing = {
-                        Text(
-                            text = uiStyle.label,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = colors.accent,
-                        )
-                    },
-                )
-            }
-
-
-            item(key = "library-title") { SettingsGroup("BIBLIOTECA") }
-            item(key = "dedupe") {
-                SettingsRow(
-                    title = "Fusionar duplicados",
-                    subtitle = "Mismo título, artista y duración · con copia de seguridad",
-                    icon = Icons.Rounded.DeleteSweep,
-                    onClick = { showDedupeDialog = true },
-                )
-            }
-            item(key = "artwork") {
-                SettingsRow(
-                    title = "Actualizar portadas",
-                    subtitle = "Busca arte que falte en background",
-                    icon = Icons.Rounded.Palette,
-                    onClick = onRefreshArtwork,
-                )
-            }
-            item(key = "storage-title") { SettingsGroup("ALMACENAMIENTO") }
-            item(key = "downloads") {
-                SettingsRow(
-                    title = "Descargas",
-                    subtitle = "$storageLabel · $downloadedCount canciones",
-                    icon = Icons.Rounded.DownloadDone,
-                    onClick = onOpenDownloads,
-                )
-            }
-            item(key = "cache") {
-                SettingsRow(
-                    title = "Borrar caché",
-                    subtitle = "Portadas y letras temporales · ${formatBytes(cacheSize)}",
-                    icon = Icons.Rounded.DeleteSweep,
-                    onClick = {
-                        scope.launch {
-                            withContext(Dispatchers.IO) {
-                                context.cacheDir.listFiles()?.forEach { it.deleteRecursively() }
-                            }
-                            cacheSize = 0L
-                        }
-                    },
-                )
-            }
-            item(key = "storage") {
-                SettingsRow(
-                    title = "Espacio libre",
-                    subtitle = "${formatBytes(freeSpace)} disponibles",
-                    icon = Icons.Rounded.Storage,
-                )
-            }
-
-            item(key = "social-title") { SettingsGroup("SALAS") }
-            item(key = "social-scan") {
-                SettingsRow(
-                    title = "Escanear QR",
-                    subtitle = "Abre la app con el servidor ya configurado",
-                    icon = Icons.Rounded.Group,
-                    onClick = scanQr,
-                )
-            }
-            if (currentSetupLink() != null) {
-                item(key = "social-qr") {
-                    SettingsRow(
-                        title = "Mostrar QR y enlace",
-                        subtitle = "Para configurar otro móvil o el desktop",
+            item(key = "appearance", contentType = "card") {
+                SettingsCard {
+                    CardRow(
+                        title = "Tema",
+                        subtitle = themeMode.subtitle,
+                        icon = Icons.Rounded.Palette,
+                        onClick = { showThemePicker = true },
+                        trailing = themeMode.label,
+                    )
+                    Hairline(modifier = Modifier.padding(horizontal = 16.dp))
+                    CardRow(
+                        title = "Estilo TUI",
+                        subtitle = uiStyle.subtitle,
                         icon = Icons.Rounded.Code,
-                        onClick = { qrLink = currentSetupLink() },
-                    )
-                }
-            }
-            if (socialLoggedIn) {
-                item(key = "social-session") {
-                    SettingsRow(
-                        title = "Sala social",
-                        subtitle = "${socialUser.ifBlank { "Tú" }} · $socialServer",
-                        icon = Icons.Rounded.Group,
-                    )
-                }
-                item(key = "social-logout") {
-                    SettingsRow(
-                        title = "Cerrar sesión",
-                        subtitle = "Revoca el token y lo borra del dispositivo",
-                        icon = Icons.Rounded.Security,
-                        onClick = onSocialLogout,
-                    )
-                }
-            } else {
-                item(key = "social-connect") {
-                    SettingsRow(
-                        title = "Conectar sala",
-                        subtitle = "Servidor, clave de cliente e invitación",
-                        icon = Icons.Rounded.Group,
-                        onClick = { showSocialDialog = true },
-                    )
-                }
-            }
-            if (!socialStorageEncrypted) {
-                item(key = "social-storage") {
-                    Text(
-                        text = "El token se guarda en almacenamiento privado sin cifrar: el Keystore no está disponible.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
-                    )
-                }
-            }
-            if (socialError != null) {
-                item(key = "social-error") {
-                    Text(
-                        text = socialError,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colors.accent,
-                        modifier = Modifier.padding(horizontal = 20.dp, vertical = 4.dp),
+                        onClick = { showStylePicker = true },
+                        trailing = uiStyle.label,
                     )
                 }
             }
 
-            item(key = "updates-title") { SettingsGroup("ACTUALIZACIONES") }
-            item(key = "updates") { updateContent() }
-
-            item(key = "logs-title") { SettingsGroup("DIAGNÓSTICO") }
-            item(key = "share-log") {
-                SettingsRow(
-                    title = "Compartir registro",
-                    subtitle = "Acciones, navegación, errores y tiempos",
-                    icon = Icons.Rounded.Info,
-                    onClick = {
-                        ActionLog.log("log.share")
-                        val intent = ActionLog.shareIntent()
-                        if (intent != null) {
-                            context.startActivity(
-                                Intent.createChooser(intent, "Compartir registro de Spote"),
+            item(key = "audio-group", contentType = "label") {
+                SettingsGroup("Audio y reproducción")
+            }
+            item(key = "audio", contentType = "card") {
+                SettingsCard {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text(
+                                text = "Velocidad por defecto",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                modifier = Modifier.weight(1f),
                             )
-                        } else {
-                            Toast.makeText(context, "Todavía no hay registro", Toast.LENGTH_SHORT).show()
+                            Text(
+                                text = formatSpeed(playbackSpeed),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colors.accent,
+                            )
                         }
-                    },
-                )
-            }
-            item(key = "clear-log") {
-                SettingsRow(
-                    title = "Borrar registro",
-                    subtitle = "Elimina los logs locales",
-                    icon = Icons.Rounded.DeleteSweep,
-                    onClick = {
-                        ActionLog.clear()
-                        Toast.makeText(context, "Registro borrado", Toast.LENGTH_SHORT).show()
-                    },
-                )
+                        Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                            SpeedOptions.forEach { speed ->
+                                SpoteChip(
+                                    text = formatSpeed(speed),
+                                    selected = abs(playbackSpeed - speed) < 0.01f,
+                                    onClick = { onSpeedChange(speed) },
+                                )
+                            }
+                        }
+                    }
+                    Hairline(modifier = Modifier.padding(horizontal = 16.dp))
+                    CardRow(
+                        title = "Saltar silencios",
+                        subtitle = "Recorta los pasajes en silencio al reproducir",
+                        icon = Icons.Rounded.VolumeUp,
+                        onClick = { onSkipSilenceChange(!skipSilence) },
+                        trailingContent = {
+                            Switch(
+                                checked = skipSilence,
+                                onCheckedChange = onSkipSilenceChange,
+                            )
+                        },
+                    )
+                }
             }
 
-            item(key = "about-title") { SettingsGroup("ACERCA DE") }
-            item(key = "version") {
-                SettingsRow(
-                    title = "Versión",
-                    subtitle = BuildConfig.VERSION_NAME,
-                    icon = Icons.Rounded.Info,
-                )
+            item(key = "library-group", contentType = "label") {
+                SettingsGroup("Biblioteca")
             }
-            item(key = "github") {
-                SettingsRow(
-                    title = "GitHub",
-                    subtitle = BuildConfig.GITHUB_REPO,
-                    icon = Icons.Rounded.CloudDownload,
-                    onClick = {
-                        uriHandler.openUri("https://github.com/${BuildConfig.GITHUB_REPO}")
-                    },
-                )
+            item(key = "library", contentType = "card") {
+                SettingsCard {
+                    CardRow(
+                        title = "Fusionar duplicados",
+                        subtitle = "Mismo título, artista y duración · con copia de seguridad",
+                        icon = Icons.Rounded.DeleteSweep,
+                        onClick = { showDedupeDialog = true },
+                    )
+                    Hairline(modifier = Modifier.padding(horizontal = 16.dp))
+                    CardRow(
+                        title = "Actualizar portadas",
+                        subtitle = "Busca arte que falte en segundo plano",
+                        icon = Icons.Rounded.Palette,
+                        onClick = onRefreshArtwork,
+                    )
+                }
             }
-            item(key = "licenses") {
-                SettingsRow(
-                    title = "Licencias",
-                    subtitle = "Rust core MIT · app GPL-3.0",
-                    icon = Icons.Rounded.Info,
-                )
+
+            item(key = "storage-group", contentType = "label") {
+                SettingsGroup("Almacenamiento")
+            }
+            item(key = "storage", contentType = "card") {
+                SettingsCard {
+                    CardRow(
+                        title = "Descargas",
+                        subtitle = "$storageLabel · $downloadedCount canciones",
+                        icon = Icons.Rounded.DownloadDone,
+                        onClick = onOpenDownloads,
+                    )
+                    Hairline(modifier = Modifier.padding(horizontal = 16.dp))
+                    CardRow(
+                        title = "Borrar caché",
+                        subtitle = "Portadas, letras y previsualizaciones · $cacheLabel",
+                        icon = Icons.Rounded.DeleteSweep,
+                        onClick = {
+                            val external = onClearCache
+                            if (external != null) {
+                                external()
+                            } else {
+                                scope.launch {
+                                    withContext(Dispatchers.IO) {
+                                        context.cacheDir.listFiles()?.forEach { it.deleteRecursively() }
+                                    }
+                                    measuredCache = 0L
+                                }
+                            }
+                        },
+                    )
+                    Hairline(modifier = Modifier.padding(horizontal = 16.dp))
+                    CardRow(
+                        title = "Espacio libre",
+                        subtitle = "${formatBytes(freeSpace)} disponibles",
+                        icon = Icons.Rounded.Storage,
+                    )
+                }
+            }
+
+            item(key = "social-group", contentType = "label") {
+                SettingsGroup("Salas y servidor")
+            }
+            item(key = "social", contentType = "card") {
+                SettingsCard {
+                    CardRow(
+                        title = "Escanear QR",
+                        subtitle = "Abre la app con el servidor ya configurado",
+                        icon = Icons.Rounded.Group,
+                        onClick = scanQr,
+                    )
+                    if (currentSetupLink() != null) {
+                        Hairline(modifier = Modifier.padding(horizontal = 16.dp))
+                        CardRow(
+                            title = "Mostrar QR y enlace",
+                            subtitle = "Para configurar otro móvil o el desktop",
+                            icon = Icons.Rounded.Code,
+                            onClick = { qrLink = currentSetupLink() },
+                        )
+                    }
+                    if (socialLoggedIn) {
+                        Hairline(modifier = Modifier.padding(horizontal = 16.dp))
+                        CardRow(
+                            title = "Sala social",
+                            subtitle = "${socialUser.ifBlank { "Tú" }} · $socialServer",
+                            icon = Icons.Rounded.Group,
+                        )
+                        Hairline(modifier = Modifier.padding(horizontal = 16.dp))
+                        CardRow(
+                            title = "Cerrar sesión",
+                            subtitle = "Revoca el token y lo borra del dispositivo",
+                            icon = Icons.Rounded.Security,
+                            onClick = onSocialLogout,
+                        )
+                    } else {
+                        Hairline(modifier = Modifier.padding(horizontal = 16.dp))
+                        CardRow(
+                            title = "Conectar sala",
+                            subtitle = "Servidor, clave de cliente e invitación",
+                            icon = Icons.Rounded.Group,
+                            onClick = { showSocialDialog = true },
+                        )
+                    }
+                }
+                if (!socialStorageEncrypted) {
+                    SettingsNote(
+                        text = "El token se guarda en almacenamiento privado sin cifrar: " +
+                            "el Keystore no está disponible.",
+                        danger = true,
+                    )
+                }
+                if (socialError != null) {
+                    SettingsNote(text = socialError, danger = true)
+                }
+            }
+
+            item(key = "system-group", contentType = "label") {
+                SettingsGroup("Sistema")
+            }
+            item(key = "updates", contentType = "slot") { updateContent() }
+            item(key = "logs", contentType = "card") {
+                SettingsCard(modifier = Modifier.padding(top = 10.dp)) {
+                    CardRow(
+                        title = "Compartir registro",
+                        subtitle = "Acciones, navegación, errores y tiempos",
+                        icon = Icons.Rounded.Info,
+                        onClick = {
+                            val external = onExportLog
+                            if (external != null) {
+                                external()
+                            } else {
+                                scope.launch {
+                                    val intent = withContext(Dispatchers.IO) {
+                                        ActionLog.log("log.share")
+                                        ActionLog.shareIntent()
+                                    }
+                                    if (intent != null) {
+                                        context.startActivity(
+                                            Intent.createChooser(
+                                                intent,
+                                                "Compartir registro de Spote",
+                                            ),
+                                        )
+                                    } else {
+                                        Toast.makeText(
+                                            context,
+                                            "Todavía no hay registro",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                }
+                            }
+                        },
+                    )
+                    Hairline(modifier = Modifier.padding(horizontal = 16.dp))
+                    CardRow(
+                        title = "Borrar registro",
+                        subtitle = "Elimina los logs locales",
+                        icon = Icons.Rounded.DeleteSweep,
+                        onClick = {
+                            ActionLog.clear()
+                            Toast.makeText(context, "Registro borrado", Toast.LENGTH_SHORT).show()
+                        },
+                    )
+                }
+            }
+
+            item(key = "about-group", contentType = "label") {
+                SettingsGroup("Acerca de")
+            }
+            item(key = "about", contentType = "card") {
+                SettingsCard {
+                    CardRow(
+                        title = "Versión",
+                        subtitle = BuildConfig.VERSION_NAME,
+                        icon = Icons.Rounded.Info,
+                    )
+                    Hairline(modifier = Modifier.padding(horizontal = 16.dp))
+                    CardRow(
+                        title = "GitHub",
+                        subtitle = BuildConfig.GITHUB_REPO,
+                        icon = Icons.Rounded.CloudDownload,
+                        onClick = {
+                            uriHandler.openUri("https://github.com/${BuildConfig.GITHUB_REPO}")
+                        },
+                    )
+                    Hairline(modifier = Modifier.padding(horizontal = 16.dp))
+                    CardRow(
+                        title = "Licencias",
+                        subtitle = "Rust core MIT · app GPL-3.0",
+                        icon = Icons.Rounded.Info,
+                    )
+                }
             }
         }
 
@@ -434,7 +528,8 @@ fun SettingsScreen(
                     ) {
                         QrCodeImage(text = encoded, size = 240.dp)
                         Text(
-                            text = "El QR contiene la clave de cliente y la invitación. Compártelo solo con quien deba entrar.",
+                            text = "El QR contiene la clave de cliente y la invitación. " +
+                                "Compártelo solo con quien deba entrar.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -568,6 +663,140 @@ fun SettingsScreen(
     }
 }
 
+/** Tarjeta agrupada: una superficie, un borde fino y filas separadas por hairline. */
+@Composable
+private fun SettingsCard(
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val colors = LocalSpoteColors.current
+    Surface(
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp),
+        color = colors.surface,
+        shape = RoundedCornerShape(18.dp),
+        border = BorderStroke(1.dp, colors.hairline),
+    ) {
+        Column(content = content)
+    }
+}
+
+@Composable
+private fun CardRow(
+    title: String,
+    icon: ImageVector? = null,
+    subtitle: String? = null,
+    onClick: (() -> Unit)? = null,
+    trailing: String? = null,
+    trailingContent: (@Composable () -> Unit)? = null,
+) {
+    val colors = LocalSpoteColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 16.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        if (icon != null) {
+            Box(
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(colors.surfaceHigh),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = colors.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+        }
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp),
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onBackground,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (subtitle != null) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        when {
+            trailingContent != null -> trailingContent()
+            trailing != null -> Text(
+                text = trailing,
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.accent,
+                maxLines = 1,
+            )
+            onClick != null -> Icon(
+                imageVector = Icons.Rounded.ChevronRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(18.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun StatusPill(text: String, tint: Color, live: Boolean = false) {
+    val colors = LocalSpoteColors.current
+    Row(
+        modifier = Modifier
+            .clip(CircleShape)
+            .background(tint.copy(alpha = 0.14f))
+            .padding(horizontal = 9.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (live) {
+            Box(
+                modifier = Modifier
+                    .size(5.dp)
+                    .clip(CircleShape)
+                    .background(colors.success),
+            )
+        }
+        Text(
+            text = text,
+            style = MaterialTheme.typography.labelSmall,
+            color = tint,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun SettingsNote(text: String, danger: Boolean = false) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodySmall,
+        color = if (danger) {
+            LocalSpoteColors.current.danger
+        } else {
+            MaterialTheme.colorScheme.onSurfaceVariant
+        },
+        modifier = Modifier.padding(start = 32.dp, end = 32.dp, top = 6.dp),
+    )
+}
+
 @Composable
 private fun SocialLoginDialog(
     initialServer: String,
@@ -596,7 +825,8 @@ private fun SocialLoginDialog(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 Text(
-                    text = "Los datos se guardan cifrados con el Keystore. Usa un servidor HTTPS y la clave que te haya dado el anfitrión.",
+                    text = "Los datos se guardan cifrados con el Keystore. Usa un servidor HTTPS " +
+                        "y la clave que te haya dado el anfitrión.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -635,7 +865,7 @@ private fun SocialLoginDialog(
                     Text(
                         text = error,
                         style = MaterialTheme.typography.bodySmall,
-                        color = LocalSpoteColors.current.accent,
+                        color = LocalSpoteColors.current.danger,
                     )
                 }
             }
@@ -661,27 +891,32 @@ private fun StylePickerDialog(
     onSelect: (SpoteUiStyle) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val colors = LocalSpoteColors.current
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Estilo TUI", style = MaterialTheme.typography.headlineSmall) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 SpoteUiStyle.entries.forEach { style ->
+                    val selected = style == current
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(14.dp))
+                            .background(
+                                if (selected) colors.surfaceHigh else Color.Transparent,
+                            )
                             .clickable { onSelect(style) }
                             .padding(10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Text(
-                            text = "\$",
+                            text = "$",
                             style = MaterialTheme.typography.titleLarge.copy(
-                                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                fontFamily = FontFamily.Monospace,
                             ),
-                            color = LocalSpoteColors.current.accent,
+                            color = colors.accent,
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
@@ -695,11 +930,11 @@ private fun StylePickerDialog(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        if (style == current) {
+                        if (selected) {
                             Icon(
                                 imageVector = Icons.Rounded.Check,
                                 contentDescription = null,
-                                tint = LocalSpoteColors.current.accent,
+                                tint = colors.accent,
                             )
                         }
                     }
@@ -728,7 +963,7 @@ fun ThemePickerDialog(
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 SpoteThemeMode.entries.forEach { mode ->
                     ThemeOption(
                         mode = mode,
@@ -751,13 +986,16 @@ private fun ThemeOption(
     selected: Boolean,
     onClick: () -> Unit,
 ) {
+    val colors = LocalSpoteColors.current
     val palette = mode.colors()
+    val shape = RoundedCornerShape(14.dp)
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(shape)
+            .background(if (selected) colors.surfaceHigh else Color.Transparent)
             .clickable(onClick = onClick)
-            .padding(8.dp),
+            .padding(9.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -793,6 +1031,11 @@ private fun ThemeOption(
     }
 }
 
+private fun formatSpeed(speed: Float): String = when {
+    abs(speed - speed.toInt()) < 0.01f -> "${speed.toInt()}x"
+    else -> String.format(java.util.Locale.US, "%.2fx", speed).trimEnd('0')
+}
+
 private fun dirSize(file: java.io.File): Long =
     if (!file.exists()) 0L
     else file.walkTopDown().filter { it.isFile }.sumOf { it.length() }
@@ -810,6 +1053,6 @@ private fun SettingsGroup(title: String) {
         text = title,
         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
         color = MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.padding(start = 20.dp, top = 20.dp, bottom = 4.dp),
+        modifier = Modifier.padding(start = 32.dp, end = 20.dp, top = 20.dp, bottom = 8.dp),
     )
 }

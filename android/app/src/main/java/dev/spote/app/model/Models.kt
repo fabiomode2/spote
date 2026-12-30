@@ -130,11 +130,40 @@ data class Genre(
     val cover: Cover,
 )
 
+/**
+ * Una palabra con tiempo propio dentro de una línea (LRC enriquecido).
+ *
+ * [endMs] es siempre conocido: si el documento no lo trae se deduce del
+ * siguiente marcador o del inicio de la línea siguiente.
+ */
+@Immutable
+data class LyricWord(
+    val startMs: Long,
+    val endMs: Long,
+    val text: String,
+)
+
 @Immutable
 data class LyricLine(
     val startMs: Long,
     val text: String,
+    /** Tiempos por palabra; vacío en las líneas que solo tienen tiempo de línea. */
+    val words: List<LyricWord> = emptyList(),
 )
+
+/** Posición/durante durante la reproducción, separada para no invalidar el resto. */
+@Immutable
+data class PlaybackProgress(
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+) {
+    val fraction: Float
+        get() = if (durationMs > 0L) {
+            (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+        } else {
+            0f
+        }
+}
 
 @Immutable
 data class HomeState(
@@ -214,7 +243,17 @@ data class PlayerState(
     val lyricsSynced: Boolean = false,
     val lyricsSource: String? = null,
     val lyricsLoading: Boolean = false,
-)
+    val isBuffering: Boolean = false,
+    val playbackSpeed: Float = 1f,
+    val skipSilence: Boolean = false,
+    val sleepTimerEndMs: Long? = null,
+    val lyricsOffsetMs: Long = 0L,
+    val error: String? = null,
+    /** Índice de la pista actual dentro de [queue]; `-1` si no se conoce. */
+    val activeIndex: Int = -1,
+) {
+    val progress: PlaybackProgress get() = PlaybackProgress(positionMs, durationMs)
+}
 
 enum class Tab { Home, Search, Library }
 
@@ -233,4 +272,6 @@ data class AppUiState(
     val artistDetails: Map<String, ArtistProfile> = emptyMap(),
     val artistLoading: Set<String> = emptySet(),
     val artistErrors: Map<String, String> = emptyMap(),
+    /** Sin red: la UI avisa y prioriza lo descargado. */
+    val isOffline: Boolean = false,
 )

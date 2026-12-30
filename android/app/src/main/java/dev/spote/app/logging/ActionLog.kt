@@ -14,6 +14,8 @@ import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -22,8 +24,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withContext
 
 /**
  * Registro de acciones exportable, pensado para diagnosticar problemas sin
@@ -266,16 +267,31 @@ object ActionLog {
     // Flush y crash handler
     // -----------------------------------------------------------------------
 
+    /**
+     * Fuerza el volcado de lo pendiente sin bloquear el hilo que llama: salta a
+     * [Dispatchers.IO] y espera allí como máximo [FLUSH_TIMEOUT_MS]. Es la forma
+     * recomendada de exportar logs desde corrutinas (p. ej. antes de compartir).
+     */
+    suspend fun flush() = withContext(Dispatchers.IO) {
+        flushBlocking()
+    }
+
+    /**
+     * Espera a que el writer drene la cola. No usa `runBlocking`: llamado desde
+     * el main thread (exportar/compartir) podía bloquearlo y deadboquear con
+     * corrutinas que necesitan el main looper; con un [CountDownLatch] acotado
+     * solo se bloquea el hilo un máximo de [FLUSH_TIMEOUT_MS].
+     */
     private fun flushBlocking() {
         if (!installed) return
         val job = writerJob ?: return
         if (!job.isActive) return
         runCatching {
-            runBlocking {
-                withTimeoutOrNull(FLUSH_TIMEOUT_MS) {
-                    val ack = CompletableDeferred<Unit>()
-                    if (channel.trySend(FlushAck(ack)).isSuccess) ack.await()
-                }
+            val ack = CompletableDeferred<Unit>()
+            if (channel.trySend(FlushAck(ack)).isSuccess) {
+                val latch = CountDownLatch(1)
+                ack.invokeOnCompletion { latch.countDown() }
+                latch.await(FLUSH_TIMEOUT_MS, TimeUnit.MILLISECONDS)
             }
         }
     }

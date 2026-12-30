@@ -1,6 +1,7 @@
 package dev.spote.app.artwork
 
 import android.content.Context
+import dev.spote.app.data.SpoteHttp
 import java.io.File
 import java.io.IOException
 import java.nio.charset.StandardCharsets
@@ -34,8 +35,9 @@ object ArtworkResolver {
     private const val USER_AGENT = "spote-android/0.3 (artwork backfill)"
     private val ARTWORK_DIR = "artwork"
 
+    // Deriva del cliente compartido: reutiliza su pool de conexiones.
     private val client: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+        SpoteHttp.client.newBuilder()
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(12, TimeUnit.SECONDS)
             .callTimeout(18, TimeUnit.SECONDS)
@@ -173,9 +175,14 @@ object ArtworkResolver {
         return digest.joinToString("") { "%02x".format(it) }.take(24)
     }
 
+    // Compiladas una sola vez: normalize() se llama por cada resultado del
+    // buscador y Regex(...) dentro de la función se recompilaba en cada llamada.
+    private val MARKS = Regex("\\p{M}+")
+    private val NON_ALNUM = Regex("[^a-z0-9]+")
+
     private fun normalize(value: String): String = Normalizer.normalize(value, Normalizer.Form.NFD)
-        .replace(Regex("\\p{M}+"), "")
+        .replace(MARKS, "")
         .lowercase(Locale.ROOT)
-        .replace(Regex("[^a-z0-9]+"), " ")
+        .replace(NON_ALNUM, " ")
         .trim()
 }

@@ -9,7 +9,6 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import dev.spote.app.setup.SetupLinkBus
 import dev.spote.app.ui.SpoteRoot
-import dev.spote.app.ui.theme.SpoteTheme
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {

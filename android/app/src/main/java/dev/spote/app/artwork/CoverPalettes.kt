@@ -21,8 +21,15 @@ import kotlinx.coroutines.withContext
  */
 object CoverPalettes {
 
+    private const val RETRY_COOLDOWN_MS = 5L * 60L * 1000L
+
     private val cache = ConcurrentHashMap<String, CoverPalette>()
-    private val failed = ConcurrentHashMap.newKeySet<String>()
+
+    /**
+     * Fallos con marca de tiempo y cooldown: una caída de red transitoria no
+     * banea la portada para siempre (antes `failed` la excluía de por vida).
+     */
+    private val failedAt = ConcurrentHashMap<String, Long>()
     private var bridge: RustBridge? = null
     private var context: Context? = null
 
@@ -39,7 +46,7 @@ object CoverPalettes {
     suspend fun load(cover: Cover?): CoverPalette? {
         val key = coverKey(cover) ?: return null
         cache[key]?.let { return it }
-        if (key in failed) return null
+        if (isInCooldown(key)) return null
         val bridge = bridge ?: return null
         val context = context ?: return null
         val path = cover?.localPath?.takeIf { it.isNotBlank() }
@@ -47,18 +54,29 @@ object CoverPalettes {
                 ArtworkResolver.cacheRemote(context, url)
             }
         if (path.isNullOrBlank()) {
-            failed += key
+            failedAt[key] = System.currentTimeMillis()
             return null
         }
         val palette = withContext(Dispatchers.IO) {
             runCatching { bridge.paletteTheme(path) }.getOrNull()
         }
         if (palette == null) {
-            failed += key
+            failedAt[key] = System.currentTimeMillis()
         } else {
             cache[key] = palette
+            failedAt.remove(key)
         }
         return palette
+    }
+
+    /** true si el último fallo es reciente; pasada la ventana, se reintenta. */
+    private fun isInCooldown(key: String): Boolean {
+        val at = failedAt[key] ?: return false
+        if (System.currentTimeMillis() - at >= RETRY_COOLDOWN_MS) {
+            failedAt.remove(key, at)
+            return false
+        }
+        return true
     }
 
     private fun coverKey(cover: Cover?): String? =

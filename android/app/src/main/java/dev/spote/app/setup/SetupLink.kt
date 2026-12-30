@@ -143,6 +143,25 @@ data class SetupLink(
 
         private fun hasControlChars(value: String): Boolean =
             value.any { char -> Character.isISOControl(char) }
+
+        /** Hosts con tráfico en claro permitido por `res/xml/network_security_config.xml`. */
+        private val CLEARTEXT_HOSTS = setOf("localhost", "127.0.0.1", "10.0.2.2", "::1")
+
+        /**
+         * Mensaje claro cuando [serverUrl] es `http://` en un host que la app no
+         * permite en claro: la red solo acepta texto claro en loopback y en
+         * 10.0.2.2 (el alias del emulador hacia el anfitrión); un `http://`
+         * público o de IP LAN se rechazaría al conectar. Devuelve `null` si la
+         * URL es usable tal cual (`https://` o `http://` en host local).
+         */
+        fun cleartextErrorMessage(serverUrl: String): String? {
+            val uri = runCatching { URI(serverUrl.trim()) }.getOrNull() ?: return null
+            if (uri.scheme?.equals("http", ignoreCase = true) != true) return null
+            val host = uri.host?.lowercase() ?: return null
+            if (host in CLEARTEXT_HOSTS) return null
+            return "http:// solo se permite en hosts locales (localhost, 127.0.0.1, 10.0.2.2); " +
+                "para «$host» usa https://"
+        }
     }
 }
 

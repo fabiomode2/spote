@@ -8,6 +8,7 @@ package dev.spote.app.remote
  * distributing binaries that link it.
  */
 
+import dev.spote.app.data.SpoteHttp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -39,8 +40,9 @@ object RemoteDownloader {
     private const val PROGRESS_STEP = 0.005f
     private const val MAX_BASE_LENGTH = 80
 
+    // Deriva del cliente compartido: reutiliza su pool de conexiones.
     private val client: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+        SpoteHttp.client.newBuilder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)

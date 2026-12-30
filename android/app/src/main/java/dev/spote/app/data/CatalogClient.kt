@@ -43,8 +43,10 @@ object CatalogClient {
         "(?i)\\s+(?:feat\\.?|ft\\.?|with|con)\\s+(.+)$",
     )
 
+    // Deriva del cliente compartido: reutiliza su pool de conexiones y solo
+    // ajusta los timeouts de catálogo.
     private val client: OkHttpClient by lazy {
-        OkHttpClient.Builder()
+        SpoteHttp.client.newBuilder()
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .callTimeout(20, TimeUnit.SECONDS)

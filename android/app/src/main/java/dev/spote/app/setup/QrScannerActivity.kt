@@ -61,6 +61,7 @@ import com.google.mlkit.vision.barcode.BarcodeScanning
 import com.google.mlkit.vision.barcode.common.Barcode
 import com.google.mlkit.vision.common.InputImage
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -123,7 +124,7 @@ private fun QrScannerScreen(
     val previewView = remember {
         PreviewView(context).apply {
             scaleType = PreviewView.ScaleType.FILL_CENTER
-            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+            implementationMode = PreviewView.ImplementationMode.PERFORMANCE
         }
     }
 
@@ -138,6 +139,8 @@ private fun QrScannerScreen(
     DisposableEffect(hasPermission, previewView) {
         if (!hasPermission) return@DisposableEffect onDispose { }
         val executor = Executors.newSingleThreadExecutor()
+        // Frames que llegan con el escáner ya cerrado se descartan sin tocar ML Kit.
+        val scannerClosed = AtomicBoolean(false)
         var provider: ProcessCameraProvider? = null
         var scanner: BarcodeScanner? = null
         var closed = false
@@ -170,7 +173,7 @@ private fun QrScannerScreen(
                 )
                 scanner?.let { barcodeScanner ->
                     analysis.setAnalyzer(executor) { imageProxy ->
-                        processFrame(imageProxy, barcodeScanner, onResult)
+                        processFrame(imageProxy, barcodeScanner, scannerClosed, onResult)
                     }
                 }
                 provider?.unbindAll()
@@ -188,9 +191,17 @@ private fun QrScannerScreen(
 
         onDispose {
             closed = true
+            // 1) Deja de llegar frames nuevos.
             runCatching { provider?.unbindAll() }
-            runCatching { scanner?.close() }
+            // 2) Los frames en vuelo no tocan el escáner a partir de ahora.
+            scannerClosed.set(true)
+            // 3) Drena el executor (como mucho un frame en curso) ANTES de
+            //    cerrar el escáner: close() con un análisis en curso raca con
+            //    ML Kit y tumbaba la activity.
             executor.shutdown()
+            runCatching { executor.awaitTermination(1, TimeUnit.SECONDS) }
+            // 4) Ahora es seguro cerrar ML Kit.
+            runCatching { scanner?.close() }
         }
     }
 
@@ -277,17 +288,29 @@ private fun QrScannerScreen(
 private fun processFrame(
     imageProxy: ImageProxy,
     scanner: BarcodeScanner,
+    scannerClosed: AtomicBoolean,
     onResult: (String) -> Unit,
 ) {
-    val mediaImage = imageProxy.image
-    if (mediaImage == null) {
+    // Un frame que llega con el escáner ya cerrado solo se descarta.
+    if (scannerClosed.get()) {
         imageProxy.close()
         return
     }
-    val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
-    scanner.process(image)
-        .addOnSuccessListener { barcodes ->
-            barcodes.firstOrNull { !it.rawValue.isNullOrBlank() }?.rawValue?.let(onResult)
+    try {
+        val mediaImage = imageProxy.image
+        if (mediaImage == null) {
+            imageProxy.close()
+            return
         }
-        .addOnCompleteListener { imageProxy.close() }
+        val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
+        scanner.process(image)
+            .addOnSuccessListener { barcodes ->
+                barcodes.firstOrNull { !it.rawValue.isNullOrBlank() }?.rawValue?.let(onResult)
+            }
+            .addOnCompleteListener { imageProxy.close() }
+    } catch (t: Throwable) {
+        // process() puede lanzar si el escáner se cerró a mitad de frame; el
+        // proxy se cierra siempre para no agotar el pool de CameraX.
+        imageProxy.close()
+    }
 }
