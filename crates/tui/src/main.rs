@@ -3,6 +3,8 @@
 mod app;
 mod artist_backfill;
 mod fetch;
+#[allow(dead_code)]
+mod game;
 mod hires;
 mod mini;
 mod setup;
@@ -1049,7 +1051,10 @@ fn event_loop(
 
         // Con animación, al ritmo de `fps`; parado, a 20 Hz (`IDLE_POLL`).
         // Antes se repintaba a 60-120 Hz siempre, incluso con la UI congelada.
-        let wait = if animating {
+        let wait = if app.game.is_active() {
+            // El juego juzga y desplaza notas a 60 Hz, sin depender de `cfg.ui.fps`.
+            Duration::from_secs_f32(1.0 / 60.0).saturating_sub(last.elapsed())
+        } else if animating {
             // El reloj de efectos decide cuándo cambia el canvas; el bucle solo
             // tiene que llegar a tiempo para no perder ese frame. El tope de
             // 30 fps que había aquí hacía que V y zen fueran a tirones.

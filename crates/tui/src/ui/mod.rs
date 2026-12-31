@@ -45,6 +45,14 @@ const PLAY: &str = "⏵";
 const PAUSE: &str = "⏸";
 
 pub fn draw(app: &mut App, buf: &mut Buffer, area: Rect) {
+    if app.game.is_active() {
+        app.art_visible_rect = None;
+        app.wallpaper_rect = None;
+        app.hi_thumbs.clear();
+        app.hit.clear();
+        crate::game::render::draw(app, buf, area);
+        return;
+    }
     draw_frame(app, buf, area);
     // Los modales de búsqueda van encima de todo, también de las vistas que
     // salen por su propio camino (zen, portada a pantalla completa...).

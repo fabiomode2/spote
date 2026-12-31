@@ -108,6 +108,20 @@ pub fn help_sections() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)>
             ],
         ),
         (
+            "ritmo",
+            vec![
+                ("H", "abrir el juego de ritmo"),
+                ("F J / D F J K / S D F J K L", "carriles 2L / 4L / 6L"),
+                ("1 / 2 / 3", "dificultad chill / normal / hyper"),
+                ("tab", "cambiar número de carriles"),
+                (", .", "offset de notas ±10 ms"),
+                ("space", "pausa / reanudar"),
+                ("R", "reiniciar la partida"),
+                ("T", "personalizar teclas"),
+                ("esc / Q", "pausar / salir del ritmo"),
+            ],
+        ),
+        (
             "sistema",
             vec![
                 ("x", "quitar de la cola"),
@@ -436,6 +450,10 @@ impl App {
                     Hint {
                         key: "espacio",
                         label: "play",
+                    },
+                    Hint {
+                        key: "H",
+                        label: "ritmo",
                     },
                     Hint {
                         key: "←→",

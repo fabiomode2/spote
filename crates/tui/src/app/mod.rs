@@ -141,10 +141,7 @@ impl Tab {
         // Derivado de `ALL`: con el `match` a mano, insertar una pestaña en
         // medio dejaba `next`/`prev` navegando por índices que ya no eran los
         // suyos, y nada avisaba en compilación.
-        Tab::ALL
-            .iter()
-            .position(|tab| *tab == self)
-            .unwrap_or(0)
+        Tab::ALL.iter().position(|tab| *tab == self).unwrap_or(0)
     }
 }
 
@@ -1171,6 +1168,7 @@ pub struct App {
     pub player: Option<Player>,
     pub spectrum: Spectrum,
     pub audio: spote_core::audio::AudioFrame,
+    pub game: crate::game::Game,
     pub downloader: Downloader,
     pub spotify_jobs: crate::spotify_jobs::SpotifyJobs,
     pub discord: crate::spotify_jobs::DiscordPresence,
@@ -1515,6 +1513,9 @@ pub struct App {
     /// que el salto no espere a `yt-dlp`.
     pub prefetched_next: Option<String>,
     pub spectrum_at: Instant,
+    /// Latencia de audio medida (EMA de `AudioDelay` de mpv), en ms. Se usa
+    /// para compensar el reloj de notas del modo ritmo.
+    pub audio_lag_ms: f32,
 }
 
 /// Frases de la letra envueltas para un ancho y un tamaño concretos.
@@ -1552,6 +1553,7 @@ impl App {
             player: None,
             spectrum: Spectrum::start(),
             audio: spote_core::audio::AudioFrame::default(),
+            game: crate::game::Game::new(),
             downloader: Downloader::start(),
             spotify_jobs: crate::spotify_jobs::SpotifyJobs::start(),
             discord: crate::spotify_jobs::DiscordPresence::start(&cfg),
@@ -1799,6 +1801,7 @@ impl App {
             enqueued_next: None,
             prefetched_next: None,
             spectrum_at: Instant::now(),
+            audio_lag_ms: 0.0,
             cfg: cfg.clone(),
         };
         app.refresh_view();
@@ -1858,10 +1861,7 @@ impl App {
         if let Err(err) = self.cfg.save() {
             // Antes todos los sitios hacían `.ok()`: si el disco era de solo
             // lectura, el usuario nunca sabía que sus ajustes no se guardaban.
-            self.toast(
-                format!("no pude guardar la config: {err}"),
-                ToastKind::Warn,
-            );
+            self.toast(format!("no pude guardar la config: {err}"), ToastKind::Warn);
         }
     }
 
@@ -2057,6 +2057,31 @@ impl App {
         self.view.get(self.selected)
     }
 
+    /// Abre el modo ritmo sobre la pista actual o un metrónomo de demostración.
+    pub fn open_game(&mut self) {
+        let demo = self.now.track.is_none();
+        let key = self
+            .now
+            .track
+            .as_ref()
+            .map(|track| track.key.clone())
+            .unwrap_or_else(|| "demo:metronome".to_string());
+        let start_ms = if demo { 0 } else { self.now.position_ms };
+        let params = crate::game::ChartParams {
+            difficulty: crate::game::Difficulty::from_config(&self.cfg.game.difficulty),
+            lanes: self.cfg.game.lanes,
+            bpm_hint: if demo { 120.0 } else { self.audio.bpm },
+        };
+        self.game
+            .open(params, crate::game::track_seed(&key), start_ms as f64);
+        self.game.configure(&self.cfg.game);
+        self.game.set_demo(demo);
+        self.game
+            .set_duration_ms(if demo { 0 } else { self.now.duration_ms });
+        self.hard_clear = true;
+        self.needs_seal = true;
+    }
+
     // --------------------------------------------------------- reproducción
     /// Devuelve la fila canónica local si la misma canción ya existe con otra
     /// clave (ISRC/Spotify frente a `sha1`). Conserva hint y portada de la
@@ -2080,6 +2105,7 @@ impl App {
 
     /// Carga una pista ya resuelta a fichero local.
     pub fn play_local(&mut self, track: TrackRef, path: Option<PathBuf>) {
+        self.game.on_track_change();
         self.play_local_inner(track, path, true);
     }
 
@@ -2644,11 +2670,17 @@ impl App {
                 self.update_started = Some(Instant::now());
                 self.update_finished = None;
                 self.overlay = Overlay::Update;
-                self.set_status(if self.update_info.as_ref().is_some_and(|info| info.is_download()) {
-                    "descargando la versión nueva… se cerrará al terminar"
-                } else {
-                    "actualizando spote… se cerrará al terminar"
-                });
+                self.set_status(
+                    if self
+                        .update_info
+                        .as_ref()
+                        .is_some_and(|info| info.is_download())
+                    {
+                        "descargando la versión nueva… se cerrará al terminar"
+                    } else {
+                        "actualizando spote… se cerrará al terminar"
+                    },
+                );
             }
             None => {
                 self.overlay = Overlay::None;
@@ -2765,7 +2797,12 @@ impl App {
     /// `label` describe de dónde salió («álbum X», «lista Y»): el panel de la
     /// cola lo pinta en la línea que separa la cola del usuario de la que va
     /// por defecto.
-    pub fn set_context(&mut self, entries: Vec<QueueEntry>, index: usize, label: impl Into<String>) {
+    pub fn set_context(
+        &mut self,
+        entries: Vec<QueueEntry>,
+        index: usize,
+        label: impl Into<String>,
+    ) {
         if entries.is_empty() {
             self.play_context.clear();
             self.context_index = 0;
@@ -3197,13 +3234,13 @@ impl App {
             return;
         }
         let hint = next.source_hint.clone().or_else(|| {
-            self.lib.source_hint(&next.key).map(|(provider, id)| {
-                spote_protocol::SourceHint {
+            self.lib
+                .source_hint(&next.key)
+                .map(|(provider, id)| spote_protocol::SourceHint {
                     provider,
                     id,
                     duration_ms: next.duration_ms,
-                }
-            })
+                })
         });
         self.prefetched_next = Some(next.key.clone());
         self.stream_resolver.prefetch(
@@ -3355,6 +3392,9 @@ impl App {
     }
 
     pub fn next_track(&mut self) {
+        if self.game.phase() != crate::game::Phase::Results {
+            self.game.on_track_change();
+        }
         if self.follow_spotify {
             self.now.position_ms = 0;
             self.expect_follow_position(0);
@@ -3445,6 +3485,9 @@ impl App {
     }
 
     pub fn prev_track(&mut self) {
+        if self.game.phase() != crate::game::Phase::Results {
+            self.game.on_track_change();
+        }
         if self.follow_spotify {
             self.now.position_ms = 0;
             self.expect_follow_position(0);
@@ -3585,6 +3628,7 @@ impl App {
             if let Some(worker) = &self.spotify_worker {
                 worker.send(SystemCommand::SetPosition(target));
             }
+            self.game.on_seek(target);
             return;
         }
         if self.now.loading || self.pending_stream.is_some() {
@@ -3593,11 +3637,13 @@ impl App {
             self.pending_seek_ms = Some(target);
             self.pending_seek_key = self.now.track.as_ref().map(|track| track.key.clone());
             self.now.position_ms = target;
+            self.game.on_seek(target);
             return;
         }
         if self.now.path.is_none() && !self.streaming {
             // Pista pendiente de descarga: no hay fichero en mpv al que
             // saltar. Evita resucitar por accidente la canción anterior.
+            self.game.on_seek(target);
             return;
         }
         self.send_control(ControlAction::Seek, Some(target));
@@ -3615,6 +3661,7 @@ impl App {
                 self.spectrum_at = Instant::now();
             }
         }
+        self.game.on_seek(target);
     }
 
     pub fn seek_relative(&mut self, delta_ms: i64) {
@@ -4246,6 +4293,40 @@ impl App {
             self.pulse.hit(0.7);
         }
         self.audio = frame;
+        if self.game.is_active() && self.game.phase() != crate::game::Phase::Results {
+            let expected_seed = self
+                .now
+                .track
+                .as_ref()
+                .map(|track| crate::game::track_seed(&track.key))
+                .unwrap_or_else(|| crate::game::track_seed("demo:metronome"));
+            if self.game.seed() != expected_seed {
+                self.open_game();
+            }
+        }
+        self.game.set_duration_ms(self.now.duration_ms);
+        if self.game.is_active() {
+            self.game.sync_lyrics(self.lyrics.as_ref());
+        }
+        self.game.update(
+            dt,
+            &self.audio,
+            self.now.position_ms,
+            self.now.playing,
+            self.song_map.as_ref(),
+        );
+
+        // Petición del juego hacia el reproductor: retry (seek a 0 +
+        // reanudar). La música nunca se pausa al fallar o terminar la partida.
+        if let Some(ms) = self.game.take_restart_request() {
+            if !self.now.playing {
+                if let Some(player) = &self.player {
+                    player.pause(false);
+                }
+                self.now.playing = true;
+            }
+            self.seek_to(ms);
+        }
 
         self.poll_player();
         self.prefetch_next();
@@ -4291,7 +4372,8 @@ impl App {
     /// (los efectos en pausa van a ese ritmo) pero no repinta 60 veces por
     /// segundo en balde.
     pub fn animating(&self) -> bool {
-        self.now.playing
+        self.game.is_active()
+            || self.now.playing
             || self.now.loading
             || self.intro < 1.0
             || self.art_fade_active
@@ -4616,9 +4698,45 @@ impl App {
                     self.set_status("mpv desconectado · reinicia spote para recuperar el audio");
                     self.toast("mpv desconectado; reinicia spote", ToastKind::Error);
                 }
+                PlayerEvent::AudioPts(pts) => {
+                    // PTS de audio de mpv: compara con la posición de vídeo
+                    // para estimar el lag de salida de audio.
+                    if self.now.awaiting_load {
+                        continue;
+                    }
+                    let audio_ms = pts.max(0.0) * 1000.0;
+                    let video_ms = self.now.position_ms as f64;
+                    let lag = (video_ms - audio_ms).clamp(0.0, 400.0) as f32;
+                    // EMA suave: 0.15 de ganancia por muestra.
+                    self.audio_lag_ms += (lag - self.audio_lag_ms) * 0.15;
+                    self.apply_audio_lag_to_game();
+                }
+                PlayerEvent::AudioDelay(delay) => {
+                    // Delay de audio reportado directamente por mpv (segundos).
+                    if self.now.awaiting_load {
+                        continue;
+                    }
+                    let lag = (delay.max(0.0) * 1000.0).clamp(0.0, 400.0) as f32;
+                    self.audio_lag_ms += (lag - self.audio_lag_ms) * 0.15;
+                    self.apply_audio_lag_to_game();
+                }
                 _ => {}
             }
         }
+    }
+
+    /// Traslada la latencia de audio medida al reloj de notas del juego.
+    fn apply_audio_lag_to_game(&mut self) {
+        if !self.game.is_active() {
+            return;
+        }
+        let lag = self.audio_lag_ms;
+        let offset = if lag > 0.0 {
+            (-lag + 20.0).clamp(-150.0, 150.0) as i32
+        } else {
+            30
+        };
+        self.game.set_base_offset_ms(offset);
     }
 
     fn poll_search(&mut self) {
@@ -4756,6 +4874,15 @@ impl App {
                     // La fila ya se puede pintar como lista sin esperar al
                     // siguiente refresco de la biblioteca.
                     self.local_ready.insert(key.clone());
+                    // Si la pista que suena es esta y aún no tiene mapa de
+                    // audio (p. ej. venía de un stream), lo analizamos ahora
+                    // que el fichero local está listo: así el modo ritmo
+                    // consigue onsets reales.
+                    if self.song_map.is_none()
+                        && self.now.track.as_ref().map(|t| t.key.as_str()) == Some(key.as_str())
+                    {
+                        self.map_worker.request(key.clone(), path.clone());
+                    }
                     self.finish_download(&key, false);
                     if self.pending_play.as_deref() == Some(key.as_str()) {
                         self.pending_play = None;
@@ -4843,8 +4970,7 @@ impl App {
                 .track
                 .as_ref()
                 .map(|track| format!("ambient:{}", track.key));
-            let wanted_mode =
-                ArtMode::parse(&self.cfg.ui.fx.mosaic_mode).unwrap_or(ArtMode::Half);
+            let wanted_mode = ArtMode::parse(&self.cfg.ui.fx.mosaic_mode).unwrap_or(ArtMode::Half);
             if wanted.as_deref() == Some(response.key.as_str()) && response.mode == wanted_mode {
                 if let Some(art) = response.art {
                     self.ambient_art = Some(art);
@@ -4921,13 +5047,12 @@ impl App {
                 self.art_retry_at = Some(Instant::now() + Duration::from_secs(5));
             }
         }
-        if response.mode == ArtMode::Plain
-            && response.png.is_some() {
-                self.art_png = response.png.take();
-                self.art_png_key = response.key.clone();
-                self.art_png_size = response.png_size;
-                self.art_png_hint = (response.w, response.h);
-            }
+        if response.mode == ArtMode::Plain && response.png.is_some() {
+            self.art_png = response.png.take();
+            self.art_png_key = response.key.clone();
+            self.art_png_size = response.png_size;
+            self.art_png_hint = (response.w, response.h);
+        }
         if let Some(palette) = response.palette {
             self.dominant = palette;
             // Override por álbum guardado en SQLite; si no hay, se usa el

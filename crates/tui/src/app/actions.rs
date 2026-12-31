@@ -45,6 +45,9 @@ impl App {
     }
 
     pub fn on_mouse(&mut self, mouse: MouseEvent) {
+        if self.game.is_active() {
+            return;
+        }
         // Shift no genera eventos de teclado por sí solo (el terminal no manda
         // la tecla suelta), pero los eventos de ratón sí traen los modifiers.
         // Con shift se enseña la × de borrado; al soltarlo se apaga también en

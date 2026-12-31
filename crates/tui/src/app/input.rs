@@ -20,6 +20,30 @@ impl App {
             self.should_quit = true;
             return;
         }
+        if self.game.is_active() {
+            let revision = self.game.config_revision();
+            self.game.input(key);
+            // Fulfill inmediato de peticiones del juego hacia mpv: Retry debe
+            // sentirse instantáneo, sin esperar al siguiente tick.
+            if let Some(ms) = self.game.take_restart_request() {
+                if !self.now.playing {
+                    if let Some(player) = &self.player {
+                        player.pause(false);
+                    }
+                    self.now.playing = true;
+                }
+                self.seek_to(ms);
+            }
+            if revision != self.game.config_revision() {
+                self.game.write_config(&mut self.cfg.game);
+                self.save_config();
+            }
+            if !self.game.is_active() {
+                self.hard_clear = true;
+                self.needs_seal = true;
+            }
+            return;
+        }
         if self.overlay != Overlay::None {
             self.handle_overlay_key(key);
             return;
@@ -389,6 +413,7 @@ impl App {
             }
             KeyCode::Char('e') if !upper => self.overlay = Overlay::Effects,
             KeyCode::Char('A') => self.open_audio(),
+            KeyCode::Char('H') => self.open_game(),
             KeyCode::Char('w') if !upper => self.open_mini(),
             KeyCode::Char('W') => self.open_wrapped(),
             KeyCode::Char('E') => self.overlay = Overlay::Layout,
@@ -739,7 +764,10 @@ mod tests {
             app.center_focus = focus;
             let before = app.viz_background;
             press(&mut app, KeyCode::Char('b'));
-            assert_ne!(app.viz_background, before, "b no alternó el fondo: {focus:?}");
+            assert_ne!(
+                app.viz_background, before,
+                "b no alternó el fondo: {focus:?}"
+            );
             assert_eq!(
                 app.cfg.ui.viz_background, app.viz_background,
                 "el cambio no llegó a la config: {focus:?}"

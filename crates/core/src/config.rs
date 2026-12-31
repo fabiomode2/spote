@@ -20,6 +20,8 @@ pub struct Config {
     pub discord: DiscordCfg,
     /// EQ, preamp, normalizador y limitador aplicados en caliente a mpv.
     pub audio: AudioCfg,
+    /// Preferencias del modo ritmo de la TUI.
+    pub game: GameCfg,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,6 +39,58 @@ impl Default for AppCfg {
     }
 }
 
+/// Preferencias del juego de ritmo. Sección propia y defaults para que los
+/// config.toml anteriores sigan funcionando sin migración.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GameCfg {
+    /// `chill`, `normal` o `hyper`.
+    pub difficulty: String,
+    /// Número de carriles: 2, 4 o 6.
+    pub lanes: u8,
+    /// Corrección en caliente del reloj de notas, en milisegundos.
+    pub offset_ms: i32,
+    /// Barra de vida (modo hardcore): muestra el medidor HP y termina la
+    /// partida al agotarla. Apagada por defecto (no-fail): fallar nunca
+    /// detiene la canción; se alterna en caliente con `V`.
+    pub health: bool,
+    /// Teclas de los carriles en modo 2L (por defecto `fj`).
+    #[serde(default = "default_keys_2l")]
+    pub keys_2l: String,
+    /// Teclas de los carriles en modo 4L (por defecto `dfjk`).
+    #[serde(default = "default_keys_4l")]
+    pub keys_4l: String,
+    /// Teclas de los carriles en modo 6L (por defecto `sdfjkl`).
+    #[serde(default = "default_keys_6l")]
+    pub keys_6l: String,
+}
+
+fn default_keys_2l() -> String {
+    "fj".to_string()
+}
+
+fn default_keys_4l() -> String {
+    "dfjk".to_string()
+}
+
+fn default_keys_6l() -> String {
+    "sdfjkl".to_string()
+}
+
+impl Default for GameCfg {
+    fn default() -> Self {
+        Self {
+            difficulty: "normal".to_string(),
+            lanes: 4,
+            offset_ms: 0,
+            health: false,
+            keys_2l: default_keys_2l(),
+            keys_4l: default_keys_4l(),
+            keys_6l: default_keys_6l(),
+        }
+    }
+}
+
 /// Opciones de red para yt-dlp (streaming y descargas).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -49,7 +103,6 @@ pub struct StreamCfg {
     /// sobre `cookies_from_browser`.
     pub cookies_file: String,
 }
-
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -122,7 +175,6 @@ pub struct ServerCfg {
     /// Clave de cliente propia (`SPOTE_CLIENT_KEYS`). Sin ella la API responde 401.
     pub client_key: String,
 }
-
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -595,12 +647,7 @@ fn backup_config(path: &Path) -> std::io::Result<()> {
 /// mencionara `[ui.layout]` desactivaba la migración del layout.
 fn has_ui_layout(text: &str) -> bool {
     text.parse::<toml::Table>()
-        .map(|table| {
-            table
-                .get("ui")
-                .and_then(|ui| ui.get("layout"))
-                .is_some()
-        })
+        .map(|table| table.get("ui").and_then(|ui| ui.get("layout")).is_some())
         .unwrap_or(false)
 }
 
@@ -694,7 +741,9 @@ mod tests {
     #[test]
     fn layout_migration_looks_at_the_parsed_table() {
         assert!(!has_ui_layout(""));
-        assert!(!has_ui_layout("# ya migrado a [ui.layout]\n[ui]\nfps = 30\n"));
+        assert!(!has_ui_layout(
+            "# ya migrado a [ui.layout]\n[ui]\nfps = 30\n"
+        ));
         assert!(has_ui_layout("[ui.layout]\nvcenter = false\n"));
     }
 

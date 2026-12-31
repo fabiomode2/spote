@@ -24,7 +24,9 @@ pub const WAVE: usize = 256;
 /// Muestreo de decodificación (mono, s16le). `audio_map` lo importa de aquí:
 /// duplicarlo con un "coincide con" dejaba que se desincronizaran en silencio.
 pub const RATE: u32 = 22_050;
-const WINDOW: usize = 2048;
+/// Ventana de la FFT. Pública para que la caché de `audio_map` guarde el
+/// tamaño con el que se calculó el mapa: un cambio aquí invalida la caché.
+pub const WINDOW: usize = 2048;
 /// HOP interno del analizador: 512 muestras ≈ 23.2 ms. También público para
 /// que `audio_map` calcule los buckets con el mismo valor.
 pub const HOP: usize = 512;
@@ -128,6 +130,11 @@ pub struct Analyzer {
     pending: Vec<f32>,
     edges: Vec<(usize, usize)>,
     bands: [f32; BANDS],
+    /// Espectro **antes** del AGC. El visualizador quiere el `bands` domado;
+    /// el detector de onsets de `audio_map` necesita la dinámica real, porque un
+    /// AGC que sube una canción floja también amplifica su ruido de fondo y
+    /// borra el salto que distingue un golpe de una nota tenida.
+    raw: [f32; BANDS],
     gain: f32,
     energy: f32,
     energy_history: Vec<f32>,
@@ -179,6 +186,7 @@ impl Analyzer {
             pending: Vec::with_capacity(HOP * 4),
             edges,
             bands: [0.0; BANDS],
+            raw: [0.0; BANDS],
             gain: 1.0,
             energy: 0.0,
             energy_history: vec![0.0; 20],
@@ -237,6 +245,13 @@ impl Analyzer {
         if self.bands.iter().all(|b| *b < 0.005) {
             self.silent = true;
         }
+    }
+
+    /// Bandas crudas del último frame: sin AGC y sin envolvente. Es lo que
+    /// consume `audio_map` para detectar onsets, donde la dinámica original es
+    /// el dato y el `bands` normalizado solo sería ruido amplificado.
+    pub fn raw_bands(&self) -> &[f32; BANDS] {
+        &self.raw
     }
 
     pub fn frame(&self) -> AudioFrame {
@@ -325,6 +340,8 @@ impl Analyzer {
             let coefficient = if target > *band { attack } else { release };
             *band += (target - *band) * coefficient;
         }
+        // Sin AGC y sin suavizado: el frame crudo, tal cual salió de la FFT.
+        self.raw = raw;
 
         // Familias de instrumentos: bombo, caja, charles y voz. Cada una tiene
         // su detector de onset independiente, así la UI puede palpitar con el

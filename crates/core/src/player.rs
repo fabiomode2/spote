@@ -36,6 +36,12 @@ pub enum PlayerEvent {
     Idle(bool),
     Volume(f64),
     Speed(f64),
+    /// `audio-pts`: instante **realmente audible** según el AO de mpv, en
+    /// segundos. `time-pos` es la posición del decodificador, que va por delante
+    /// del altavoz (búfer del AO); con esto se puede medir ese adelanto.
+    AudioPts(f64),
+    /// `audio-delay`: retardo que mpv aplica a la pista de audio, en segundos.
+    AudioDelay(f64),
     /// `playlist_entry_id` del fichero que terminó.
     Eof(i64),
     Error(String, i64),
@@ -315,6 +321,8 @@ async fn run(
         (4, "idle-active"),
         (5, "volume"),
         (6, "speed"),
+        (7, "audio-pts"),
+        (8, "audio-delay"),
     ] {
         let command = json!({"command": ["observe_property", id, prop]});
         write_half
@@ -417,6 +425,8 @@ fn handle_line(line: &str, events: &broadcast::Sender<PlayerEvent>) {
                 4 => data.and_then(Value::as_bool).map(PlayerEvent::Idle),
                 5 => data.and_then(Value::as_f64).map(PlayerEvent::Volume),
                 6 => data.and_then(Value::as_f64).map(PlayerEvent::Speed),
+                7 => data.and_then(Value::as_f64).map(PlayerEvent::AudioPts),
+                8 => data.and_then(Value::as_f64).map(PlayerEvent::AudioDelay),
                 _ => None,
             };
             if let Some(event) = event {
@@ -523,6 +533,17 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), PlayerEvent::StartFile(7));
         handle_line(r#"{"event":"file-loaded"}"#, &tx);
         assert_eq!(rx.try_recv().unwrap(), PlayerEvent::FileLoaded);
+        // Las dos propiedades del reloj de audio real.
+        handle_line(
+            r#"{"event":"property-change","id":7,"name":"audio-pts","data":12.25}"#,
+            &tx,
+        );
+        assert_eq!(rx.try_recv().unwrap(), PlayerEvent::AudioPts(12.25));
+        handle_line(
+            r#"{"event":"property-change","id":8,"name":"audio-delay","data":0.05}"#,
+            &tx,
+        );
+        assert_eq!(rx.try_recv().unwrap(), PlayerEvent::AudioDelay(0.05));
         handle_line("basura", &tx);
         assert!(rx.try_recv().is_err());
     }
